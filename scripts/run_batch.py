@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-iPhone / Apple Watch 语音备忘录 → Mac 本地 0 Token 转写、声纹识别与四档分流总控 (run_batch.py)
+双端互补随身拾音（iPhone / Watch 语音备忘录 + NotePin S 本机 OpenPin 直连）→ Mac 本地 0 Token 转写、声纹识别与四档分流总控 (run_batch.py)
 
 运行节奏：平时占内存 0 MB；每天 13:00 / 20:30 或手动 `--latest` 唤醒一次：
-1. 加进程排他锁 -> 从 macOS 苹果语音备忘录同步目录执行 APFS 零额外占盘增量克隆 -> 重读最新 state.json；
+1. 加进程排他锁 -> 从 macOS 苹果语音备忘录与本机 OpenPin 直连目录分别执行 APFS 零额外占盘增量克隆 -> 重读最新 state.json；
 2. 若无新音频：依然检查历史 `pending_intranet` 切片并在联网后自动回填，执行 30 天安全清理、刷新索引并增量同步至多端 Obsidian 后退出；
 3. 若有新原音：先记账 `in_progress` 再搬运归档（防中断丢文件或重名覆盖）->
    Phase 1：全批次完成 VAD（保墙上时间）、防冲淡多窗本人声纹计算、背靠背日程拆场、熟人声纹严格直认与防名单幻觉热词转写；
-   Phase 2：汇总全批次与相邻日期（±1 天）跨午夜本人开口时间窗 -> 真·四档价值分流门禁 + 5 道安全删除锁 -> 写切片/碎碎念收件箱/会议草稿并同步至多端 Obsidian。
+   Phase 2：汇总全批次与相邻日期（±1 天）跨午夜本人开口时间窗 -> 双端同场重叠自动去重保备份 -> 真·四档价值分流门禁 + 5 道安全删除锁 -> 写切片/碎碎念收件箱/会议草稿并同步至多端 Obsidian。
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", SCRIPT_DIR.parent))
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import sync_openpin
 import sync_schedule
 import sync_voice_memos
 from transcribe_engine import EpisodeResult, LocalVoiceEngine, decode_audio_16k_mono, resolve_recording_start
@@ -585,6 +586,106 @@ def _read_sidecar_custom_title(archived_audio: Path) -> str:
     return ""
 
 
+def _read_sidecar_capture_source(audio_path: Path) -> str:
+    for cand in (
+        audio_path.with_suffix(".metadata.json"),
+        audio_path.with_name(f"{audio_path.stem}_metadata.json"),
+    ):
+        if cand.exists():
+            try:
+                obj = json.loads(cand.read_text(encoding="utf-8"))
+                src = str(obj.get("source") or "").strip()
+                if src:
+                    return src
+            except Exception:
+                pass
+    if "_vm_" in audio_path.name:
+        return "apple_voice_memos"
+    if "_pin_" in audio_path.name:
+        return "openpin_notepin_s"
+    return "external_inbox"
+
+
+def _infer_meta_capture_source(meta: Dict[str, Any]) -> str:
+    src = str(meta.get("capture_source") or "").strip()
+    if src:
+        return src
+    raw_p = str(meta.get("raw_audio_path") or "")
+    if "_vm_" in raw_p:
+        return "apple_voice_memos"
+    if "_pin_" in raw_p:
+        return "openpin_notepin_s"
+    return ""
+
+
+def _format_source_badge(capture_source: str) -> str:
+    if capture_source == "apple_voice_memos":
+        return "📱手机"
+    if capture_source == "openpin_notepin_s":
+        return "📌胶囊"
+    return ""
+
+
+def _load_existing_episode_spans_for_dates(dates: set[str]) -> List[Dict[str, Any]]:
+    """加载同日期已有有效切片的时段与采集端来源，用于双端同时开录同一场对话时的防重去重。"""
+    spans: List[Dict[str, Any]] = []
+    ep_dir = VAULT_ROOT / "episodes"
+    if not ep_dir.exists():
+        return spans
+    for epf in sorted(ep_dir.glob("*.md")):
+        if epf.name[:10] not in dates:
+            continue
+        meta, _ = _parse_frontmatter(epf)
+        if meta.get("duplicate_of_episode"):
+            continue
+        try:
+            ws = dt.datetime.strptime(str(meta["wall_start"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SH_TZ)
+            we = dt.datetime.strptime(str(meta["wall_end"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=SH_TZ)
+        except Exception:
+            continue
+        spans.append(
+            {
+                "episode_id": str(meta.get("episode_id") or epf.stem),
+                "audio_uid": str(meta.get("audio_uid") or ""),
+                "capture_source": _infer_meta_capture_source(meta),
+                "wall_start": ws,
+                "wall_end": we,
+            }
+        )
+    return spans
+
+
+def _find_cross_source_duplicate(
+    ep: EpisodeResult,
+    audio_uid: str,
+    capture_source: str,
+    existing_spans: List[Dict[str, Any]],
+    min_overlap_sec: float = 45.0,
+    min_overlap_ratio: float = 0.70,
+) -> str:
+    """
+    当手机与 NotePin S 在同一时段同时开启录下了同一场对话（跨源重叠 >=45 秒且覆盖较短一方 >=70%）：
+    返回主切片 episode_id，将后处理的另一端标记为双端备份（保留原音与切片，但不重复出会议纪要或碎碎念条目）。
+    """
+    cur_dur = max(0.0, (ep.wall_end - ep.wall_start).total_seconds())
+    if cur_dur < min_overlap_sec or not capture_source:
+        return ""
+    for sp in existing_spans:
+        if sp["audio_uid"] == audio_uid:
+            continue
+        other_src = sp.get("capture_source") or ""
+        if other_src and other_src == capture_source:
+            continue
+        ov = (min(ep.wall_end, sp["wall_end"]) - max(ep.wall_start, sp["wall_start"])).total_seconds()
+        if ov < min_overlap_sec:
+            continue
+        other_dur = max(1.0, (sp["wall_end"] - sp["wall_start"]).total_seconds())
+        ratio = ov / max(1.0, min(cur_dur, other_dur))
+        if ratio >= min_overlap_ratio:
+            return str(sp["episode_id"])
+    return ""
+
+
 def _determine_episode_kind(
     ep: EpisodeResult,
     tier: str,
@@ -647,6 +748,8 @@ def _write_episode_markdown(
     settings: Dict[str, Any],
     precomputed_tier: Optional[Tuple[str, bool, bool]] = None,
     ai_focus_windows: Optional[List[Tuple[dt.datetime, dt.datetime]]] = None,
+    capture_source: str = "",
+    duplicate_of_episode: str = "",
 ) -> Path:
     date_str = ep.wall_start.strftime("%Y-%m-%d")
     hm_start = ep.wall_start.strftime("%H%M")
@@ -658,6 +761,7 @@ def _write_episode_markdown(
     colleagues_pool = _load_enrolled_colleagues(vp_db)
     vip_hits = [s for s in ep.speakers_summary if s in vip_map]
     pins, has_unparsed_pins = _read_sidecar_pins(archived_audio, ep)
+    cap_src = capture_source or _read_sidecar_capture_source(archived_audio)
 
     if precomputed_tier is not None:
         tier, crystallized_init, drop_t4 = precomputed_tier
@@ -669,16 +773,19 @@ def _write_episode_markdown(
             time_source=time_source,
         )
 
+    if duplicate_of_episode:
+        crystallized_init = True
+
     ep_kind = _determine_episode_kind(ep, tier, settings, enrolled_colleagues=colleagues_pool)
     custom_title = _read_sidecar_custom_title(archived_audio) if ep.index == 1 else ""
     title_label = ev["title"] if ev else _friendly_title_for_kind(ep_kind, ep.index, custom_title, ep.speakers_summary)
     slug = _slugify(title_label)
 
     ep_path = VAULT_ROOT / "episodes" / f"{date_str}_{hm_start}-{hm_end}_{ep.index:02d}_{audio_uid[:6]}_{slug}.md"
-    rel_audio = archived_audio.relative_to(VAULT_ROOT)
+    rel_audio = archived_audio.resolve().relative_to(VAULT_ROOT.resolve())
 
-    # 非档位 1 不保留待确认试听切片；档位 1 默认也在 enable_pending_samples=false 时关闭试听切片
-    if tier != "tier_1_decision" and ep.pending_records:
+    # 非档位 1（或双端重复备份切片）不保留待确认试听切片；档位 1 默认也在 enable_pending_samples=false 时关闭试听切片
+    if (tier != "tier_1_decision" or duplicate_of_episode) and ep.pending_records:
         placeholder_set = {rec["placeholder"] for rec in ep.pending_records if rec.get("placeholder")}
         for rec in ep.pending_records:
             wav_p = rec.get("sample_wav")
@@ -710,6 +817,8 @@ def _write_episode_markdown(
         "---",
         f'episode_id: "{date_str}_{hm_start}_{ep.index:02d}_{audio_uid[:6]}"',
         f'audio_uid: "{audio_uid}"',
+        f'capture_source: "{cap_src}"',
+        f'duplicate_of_episode: "{duplicate_of_episode}"',
         f'date: "{date_str}"',
         f'wall_start: "{ep.wall_start.strftime("%Y-%m-%d %H:%M:%S")}"',
         f'wall_end: "{ep.wall_end.strftime("%Y-%m-%d %H:%M:%S")}"',
@@ -731,7 +840,7 @@ def _write_episode_markdown(
         f'tier: "{tier}"',
         f'episode_kind: "{ep_kind}"',
         f'crystallized: {"true" if crystallized_init else "false"}',
-        f'auto_ignored_tier3: {"true" if drop_t4 else "false"}',
+        f'auto_ignored_tier3: {"true" if (drop_t4 or bool(duplicate_of_episode)) else "false"}',
         "shareable: false",
         "---",
         "",
@@ -750,6 +859,10 @@ def _write_episode_markdown(
     else:
         lines.append(f"- **日程关联状态**：未命中正式日程（分流档位：`{tier}`）")
 
+    if duplicate_of_episode:
+        lines.append(
+            f"- **🔁 双端同场备份保护**：本段与另一端主录音 `{duplicate_of_episode}` 时段高度重合，已自动保留原音备份并跳过重复生成会议纪要或碎碎念条目。"
+        )
     if focus_pairs:
         fmt_focus = "、".join(f"`{a[11:16]}–{b[11:16]}`" for a, b in focus_pairs)
         lines.append(f"- **🎯 AI 重点阅读区间（开放工位混合段降噪）**：建议优先提取 {fmt_focus} 前后对话，其余时段为旁人环境背景。")
@@ -959,7 +1072,12 @@ def refresh_index_md() -> None:
         spks_list = list(dict.fromkeys(spks_list))
         vips_hit = _detect_vips_in_meta(meta, vip_map)
         pin_cnt = int(meta.get("hardware_pins_count") or 0)
+        src_badge = _format_source_badge(_infer_meta_capture_source(meta))
         badges = []
+        if src_badge:
+            badges.append(f"`{src_badge}`")
+        if meta.get("duplicate_of_episode"):
+            badges.append("🔁[同场备份]")
         if vips_hit:
             badges.append(f"🔥[含{'/'.join(vips_hit)}]")
         if pin_cnt > 0:
@@ -998,7 +1116,7 @@ def refresh_index_md() -> None:
                 f"| `{rdate}` | 💭 当日碎碎念与即兴交谈汇总（独白 `{solo_cnt}` 段 / 交谈 `{chat_cnt}` 段，共 `{tot_cnt}` 段） | [打开收件箱](ramblings/{rf.name}) |"
             )
     if not ram_rows:
-        ram_rows.append("| *（暂无当日碎碎念汇总）* | 用 iPhone / Apple Watch 语音备忘录随口录一段想法，批处理后自动按天汇聚于此并同步至 Obsidian | - |")
+        ram_rows.append("| *（暂无当日碎碎念汇总）* | 用 NotePin S（路上碎碎念）或 iPhone 语音备忘录随口录一段想法，批处理后自动按天汇聚于此并同步至 Obsidian | - |")
 
     settings_p = VAULT_ROOT / "config" / "settings.json"
     obs_cfg: Dict[str, Any] = {}
@@ -1191,10 +1309,12 @@ def refresh_daily_ramblings_md() -> List[Path]:
             dur_s = float(meta.get("speech_seconds") or 0.0)
             pin_cnt = int(meta.get("hardware_pins_count") or 0)
             pin_str = f" · 📌 含 {pin_cnt} 处重点打标" if pin_cnt > 0 else ""
+            src_badge = _format_source_badge(_infer_meta_capture_source(meta))
+            src_prefix = f"{src_badge} · " if src_badge else ""
             raw_rel = str(meta.get("raw_audio_path") or "")
             sec_lines.extend(
                 [
-                    f"### {idx_e}. `{ws}–{we}` [{badge}]（有效语音 `{dur_s:.1f}s`{pin_str}）",
+                    f"### {idx_e}. `{ws}–{we}` [{src_prefix}{badge}]（有效语音 `{dur_s:.1f}s`{pin_str}）",
                     f"- **来源切片**：`episodes/{epf.name}`（原音：`{raw_rel}`）",
                     "",
                     dlg if dlg else "- *（无有效识别文本）*",
@@ -1270,9 +1390,9 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) ->
             changed_cnt += 1
 
     overview = [
-        "# 随身语音收件箱（iPhone 录音 → Mac 0 Token 转写 → 全端 Obsidian 同步）",
+        "# 随身语音收件箱（双端互补录音 → Mac 0 Token 转写 → 全端 Obsidian 同步）",
         "",
-        "> 本目录由 Mac 本机 `voice-memory`（每天 `13:00` & `20:30` 及手动批处理）自动增量更新，支持在 **iPhone / iPad / Mac** 任意端直接翻阅你的碎碎念与会议草稿。",
+        "> 本目录由 Mac 本机 `voice-memory`（`iPhone 语音备忘录` + `NotePin S 本地 OpenPin 直连`，每天 `13:00` & `20:30` 及手动批处理）自动增量更新，支持在 **iPhone / iPad / Mac** 任意端直接翻阅你的碎碎念与会议草稿。",
         "",
         "## 一、💭 每日碎碎念与闪念收件箱（按天聚合）",
         "",
@@ -1532,8 +1652,9 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         settings = json.loads((VAULT_ROOT / "config" / "settings.json").read_text(encoding="utf-8"))
         state_path = VAULT_ROOT / "config" / "state.json"
 
-        # 1. 先从本机苹果语音备忘录同步新录音（APFS 零双倍占盘克隆），随后重读最新 state.json
+        # 1. 先从本机苹果语音备忘录与本机 OpenPin 直连目录同步新录音（APFS 零双倍占盘克隆），随后重读最新 state.json
         vm_res = sync_voice_memos.sync_new_voice_memos(latest_only=latest_only, settings=settings)
+        op_res = sync_openpin.sync_new_openpin_recordings(latest_only=latest_only, settings=settings)
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
         processed_map: Dict[str, Any] = state.setdefault("processed_files", {})
 
@@ -1570,7 +1691,15 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
             p for p in inbox_dir.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTS
         )
         if latest_only and len(inbox_files) > 1:
-            inbox_files = [max(inbox_files, key=lambda x: x.stat().st_mtime)]
+            inbox_files = [max(inbox_files, key=lambda x: resolve_recording_start(x)[0])]
+        elif len(inbox_files) > 1:
+            # 双端同批到达时优先处理手机桌面录音（多人远场声纹更稳），重叠的另一端自动归为同场备份
+            def _inbox_sort_key(p: Path) -> Tuple[int, float]:
+                src = _read_sidecar_capture_source(p)
+                pri = 0 if src == "apple_voice_memos" else (1 if src == "openpin_notepin_s" else 2)
+                return (pri, resolve_recording_start(p)[0].timestamp())
+
+            inbox_files.sort(key=_inbox_sort_key)
 
         work_items: List[Tuple[str, Path, bool]] = list(resume_queue)
         seen_hashes = {h for h, _, _ in resume_queue}
@@ -1604,6 +1733,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
             out_idle: Dict[str, Any] = {
                 "status": "no_new_audio",
                 "apple_voice_memos_sync": vm_res.get("status"),
+                "openpin_notepin_sync": op_res.get("status"),
                 "obsidian_inbox_sync": obs_sync.get("status"),
                 "schedule_cache_status": today_sched["status"],
                 "backfilled_offline_episodes": backfilled_cnt,
@@ -1687,6 +1817,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
                 {
                     "f_hash": f_hash,
                     "archived_audio": archived_audio,
+                    "capture_source": _read_sidecar_capture_source(archived_audio),
                     "is_resumed": is_archived,
                     "rec_start": rec_start,
                     "rec_date": rec_date,
@@ -1697,15 +1828,17 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
                 }
             )
 
-        # Phase 2：跨文件/跨午夜收集全批次本人开口窗口 -> 统一四档定档 & 安全控制落盘
+        # Phase 2：跨文件/跨午夜收集全批次本人开口窗口 + 加载已有切片时段用于双端同场防重 -> 统一四档定档 & 安全控制落盘
         self_windows = _collect_self_speech_windows(
             batch_dates, batch_episodes_with_starts=all_batch_episodes, soft_thresh=soft_thresh
         )
+        existing_spans = _load_existing_episode_spans_for_dates(batch_dates)
         batch_results = []
 
         for item in prepared_files:
             f_hash = item["f_hash"]
             archived_audio = item["archived_audio"]
+            capture_source = item["capture_source"]
             rec_start = item["rec_start"]
             time_source = item["time_source"]
             sched_status = item["sched_status"]
@@ -1747,6 +1880,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
                     continue
 
                 ai_focus = _compute_ai_focus_windows(ep, settings)
+                dup_of = _find_cross_source_duplicate(ep, f_hash, capture_source, existing_spans)
                 ep_md = _write_episode_markdown(
                     ep,
                     rec_start,
@@ -1756,12 +1890,24 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
                     settings,
                     precomputed_tier=tier_tuple,
                     ai_focus_windows=ai_focus,
+                    capture_source=capture_source,
+                    duplicate_of_episode=dup_of,
                 )
                 touched_files = [str(ep_md.relative_to(VAULT_ROOT))]
                 mt_md = None
-                if tier_val == "tier_1_decision":
+                if tier_val == "tier_1_decision" and not dup_of:
                     mt_md = _write_meeting_scaffold(ep, ep_md, f_hash)
                     touched_files.append(str(mt_md.relative_to(VAULT_ROOT)))
+                if not dup_of:
+                    existing_spans.append(
+                        {
+                            "episode_id": f"{ep.wall_start.strftime('%Y-%m-%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}",
+                            "audio_uid": f_hash,
+                            "capture_source": capture_source,
+                            "wall_start": ep.wall_start,
+                            "wall_end": ep.wall_end,
+                        }
+                    )
 
                 for rec in ep.pending_records:
                     rec["files"] = touched_files
@@ -1771,6 +1917,8 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
                     {
                         "episode_md": str(ep_md.relative_to(VAULT_ROOT)),
                         "meeting_md": str(mt_md.relative_to(VAULT_ROOT)) if mt_md else None,
+                        "capture_source": capture_source,
+                        "duplicate_of_episode": dup_of or None,
                         "wall_window": f"{ep.wall_start.strftime('%H:%M:%S')}–{ep.wall_end.strftime('%H:%M:%S')}",
                         "speech_seconds": ep.speech_seconds,
                         "calendar_status": ep.calendar_status,
@@ -1829,6 +1977,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         out_done: Dict[str, Any] = {
             "status": "processed",
             "apple_voice_memos_sync": vm_res,
+            "openpin_notepin_sync": op_res,
             "obsidian_inbox_sync": obs_sync,
             "daily_ramblings_updated": [str(p.relative_to(VAULT_ROOT)) for p in ram_written],
             "files_processed": len(batch_results),

@@ -54,6 +54,12 @@
     "min_duration_sec": 1.2,
     "min_stable_age_sec": 8.0
   },
+  "openpin": {
+    "enabled": true,
+    "data_dir": "~/Library/Application Support/Plaud V2",
+    "min_duration_sec": 1.2,
+    "min_stable_age_sec": 5.0
+  },
   "obsidian_sync": {
     "enabled": false,
     "voice_inbox_dir": "~/Documents/ObsidianVault/01-raw-sync/voice-inbox",
