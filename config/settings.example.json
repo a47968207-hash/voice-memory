@@ -1,0 +1,66 @@
+{
+  "timezone": "Asia/Shanghai",
+  "asr": {
+    "engine": "mlx_audio",
+    "model": "mlx-community/Qwen3-ASR-1.7B-8bit",
+    "language": "Chinese",
+    "max_tokens": 2048,
+    "upgrade_options_comment": "首次运行会自动从 HuggingFace 缓存 MLX 8bit 权重；8GB 内存老款 M1 也可改为 Qwen3-ASR-0.6B-8bit"
+  },
+  "vad_and_slicing": {
+    "min_speech_duration_sec": 0.45,
+    "turn_silence_gap_sec": 0.75,
+    "max_turn_duration_sec": 28.0,
+    "episode_break_silence_sec": 300.0,
+    "min_episode_speech_sec": 1.2
+  },
+  "speaker_voiceprint": {
+    "embedding_model": "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+    "auto_fill_cosine_threshold": 0.64,
+    "auto_fill_margin_threshold": 0.03,
+    "hint_cosine_threshold": 0.48,
+    "same_episode_cluster_threshold": 0.62,
+    "min_clean_seconds_for_voiceprint": 4.0,
+    "strict_anti_pollution": true,
+    "enable_pending_samples": false
+  },
+  "tiering": {
+    "self_soft_cosine_threshold": 0.56,
+    "near_self_window_sec": 900.0,
+    "near_calendar_protect_sec": 15.0,
+    "uninvited_meeting_long_sec": 120.0,
+    "uninvited_meeting_long_terms": 3,
+    "uninvited_meeting_short_sec": 45.0,
+    "uninvited_meeting_short_terms": 5,
+    "colleague_work_min_terms": 2,
+    "open_office_focus_min_episode_sec": 600.0,
+    "open_office_focus_pad_sec": 120.0,
+    "tier4_physical_delete_enabled": false
+  },
+  "calendar_matching": {
+    "min_overlap_minutes": 3.0,
+    "min_overlap_ratio": 0.25,
+    "early_start_grace_minutes": 10.0,
+    "overtime_grace_minutes": 15.0,
+    "provider_commands": []
+  },
+  "retention": {
+    "raw_audio_keep_days": 30
+  },
+  "apple_voice_memos": {
+    "enabled": true,
+    "recordings_dir": "~/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings",
+    "min_duration_sec": 1.2,
+    "min_stable_age_sec": 8.0
+  },
+  "obsidian_sync": {
+    "enabled": false,
+    "voice_inbox_dir": "~/Documents/ObsidianVault/01-raw-sync/voice-inbox",
+    "decision_vault_index": "",
+    "reference_library_dir": ""
+  },
+  "batch_schedule_times": [
+    "13:00",
+    "20:30"
+  ]
+}

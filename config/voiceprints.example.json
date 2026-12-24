@@ -1,0 +1,5 @@
+{
+  "model": "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+  "dimension": 192,
+  "speakers": {}
+}

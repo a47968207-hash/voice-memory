@@ -1,0 +1,32 @@
+# Python & macOS
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local offline model weights (download via scripts/setup_models.sh)
+models/*.onnx
+models/*.bin
+models/*.pt
+models/sherpa-onnx-*/
+
+# Personal runtime audio, transcripts & generated indexes (NEVER commit private voice data)
+inbox/
+archive_audio/
+episodes/
+meetings/
+ramblings/
+clips/
+logs/
+00-index.md
+
+# Personal runtime configuration, enrolled voiceprints & state ledgers
+# (Only config/*.example.json templates are tracked)
+config/*
+!config/*.example.json
+
+# Local/internal review drafts
+docs/*Codex评审报告*
+docs/全天录音*
+docs/项目整体技术架构与运行逻辑详解（带大白话旁注版）.md
+docs/wearable-recorder-vs-phone-memory-codex-audit.*

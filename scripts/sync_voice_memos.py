@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""
+苹果原生语音备忘录 → voice-memory 全自动增量零冗余接入器 (sync_voice_memos.py)
+
+核心特性：
+1. 只读读取 macOS 本机语音备忘录同步库 (`CloudRecordings.db` + `.m4a`)，自动捕获 iPhone / Apple Watch / iPad / Mac 新录音；
+2. 自动识别并跳过手机上已滑入“最近删除”回收站的录音 (`ZEVICTIONDATE IS NOT NULL`)；
+3. 防 iCloud 半截同步抢跑：校验文件最后修改静置时间与 ffprobe 实际时长完整性，未传完自动留待下一轮；
+4. APFS 写时复制克隆 (`/bin/cp -c`)：在同盘 Mac 上多占物理磁盘空间为 0 MB，且绝不删改苹果语音备忘录原目录任何文件；
+5. 首次启动默认以当前时刻建立安全增量水线（不乱翻早年历史旧账），支持 `--since YYYY-MM-DD` 或 `--pull-latest-any` 按需补拉。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+SH_TZ = ZoneInfo("Asia/Shanghai")
+APPLE_EPOCH_OFFSET = 978307200.0  # 2001-01-01 00:00:00 UTC
+VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().parent.parent))
+STATE_PATH = VAULT_ROOT / "config" / "state.json"
+SETTINGS_PATH = VAULT_ROOT / "config" / "settings.json"
+INBOX_DIR = VAULT_ROOT / "inbox"
+DEFAULT_VOICE_MEMOS_DIR = Path.home() / "Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings"
+FFPROBE = "/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").exists() else "ffprobe"
+
+_ISO_LABEL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+_DEFAULT_LABEL_RE = re.compile(r"^(新录音|New Recording)(\s*\d+)?$", re.I)
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _clone_or_copy(src: Path, dst: Path) -> str:
+    """在 macOS APFS 同卷上优先使用写时复制克隆 (`cp -c`)，额外物理磁盘占用为 0 字节。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if Path("/bin/cp").exists():
+        res = subprocess.run(["/bin/cp", "-c", str(src), str(dst)], capture_output=True)
+        if res.returncode == 0 and dst.exists():
+            return "apfs_clone"
+    shutil.copy2(src, dst)
+    return "copy2"
+
+
+def _probe_audio_duration(path: Path) -> Optional[float]:
+    try:
+        proc = subprocess.run(
+            [FFPROBE, "-v", "quiet", "-print_format", "json", "-show_format", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        fmt = (json.loads(proc.stdout).get("format") or {})
+        dur = fmt.get("duration")
+        return float(dur) if dur is not None else None
+    except Exception:
+        return None
+
+
+def _clean_custom_title(label_sort: Any, label_raw: Any) -> str:
+    for cand in (label_sort, label_raw):
+        s = str(cand or "").strip()
+        if not s or _ISO_LABEL_RE.match(s) or _DEFAULT_LABEL_RE.match(s):
+            continue
+        return re.sub(r"[\\/:*?\"<>|\r\n]+", "_", s).strip("._ ")[:48]
+    return ""
+
+
+def _resolve_recordings_dir(settings: Optional[Dict[str, Any]] = None) -> Path:
+    env_dir = os.environ.get("VOICE_MEMOS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if settings is None and SETTINGS_PATH.exists():
+        try:
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            settings = {}
+    vm_cfg = (settings or {}).get("apple_voice_memos") or {}
+    cfg_dir = str(vm_cfg.get("recordings_dir") or "").strip()
+    return Path(cfg_dir).expanduser() if cfg_dir else DEFAULT_VOICE_MEMOS_DIR
+
+
+def discover_voice_memos(
+    recordings_dir: Optional[Path] = None,
+    min_duration_sec: float = 1.2,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    rec_dir = recordings_dir or _resolve_recordings_dir()
+    if not rec_dir.exists():
+        return "dir_not_found", []
+    try:
+        _ = list(rec_dir.iterdir())
+    except PermissionError:
+        return "permission_denied", []
+
+    db_path = rec_dir / "CloudRecordings.db"
+    items_by_filename: Dict[str, Dict[str, Any]] = {}
+    trashed_filenames: set[str] = set()
+
+    if db_path.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(ZCLOUDRECORDING)").fetchall()}
+            sel_uuid = "ZUNIQUEID" if "ZUNIQUEID" in cols else "''"
+            sel_lsort = "ZCUSTOMLABELFORSORTING" if "ZCUSTOMLABELFORSORTING" in cols else "''"
+            sel_lraw = "ZCUSTOMLABEL" if "ZCUSTOMLABEL" in cols else "''"
+            sel_evict = "ZEVICTIONDATE" if "ZEVICTIONDATE" in cols else "NULL"
+            query = (
+                f"SELECT {sel_uuid}, ZDATE, ZDURATION, ZPATH, {sel_lsort}, {sel_lraw}, {sel_evict} "
+                "FROM ZCLOUDRECORDING"
+            )
+            for zuuid, zdate, zdur, zpath, zlsort, zlraw, zevict in conn.execute(query).fetchall():
+                if not zpath:
+                    continue
+                fname = Path(str(zpath)).name
+                if zevict is not None:
+                    trashed_filenames.add(fname)
+                    continue
+                if not isinstance(zdate, (int, float)):
+                    continue
+                dur_f = float(zdur or 0.0)
+                if 0.0 < dur_f < min_duration_sec:
+                    continue
+                f_p = rec_dir / fname
+                start_ts = float(zdate) + APPLE_EPOCH_OFFSET
+                start_dt = dt.datetime.fromtimestamp(start_ts, tz=SH_TZ)
+                uid = str(zuuid or "").strip() or fname
+                items_by_filename[fname] = {
+                    "uid": uid,
+                    "filename": fname,
+                    "path": f_p,
+                    "start_ts": start_ts,
+                    "start_iso": start_dt.isoformat(timespec="seconds"),
+                    "db_duration_sec": round(dur_f, 3),
+                    "custom_title": _clean_custom_title(zlsort, zlraw),
+                    "from_db": True,
+                }
+            conn.close()
+        except Exception:
+            pass
+
+    for f_p in sorted(rec_dir.glob("*.m4a")):
+        if f_p.name in trashed_filenames or f_p.name in items_by_filename:
+            continue
+        m_fn = re.match(r"^(20\d{6})\s+(\d{6})(?:-([A-Za-z0-9]+))?", f_p.stem)
+        if m_fn:
+            dt_obj = dt.datetime.strptime(m_fn.group(1) + m_fn.group(2), "%Y%m%d%H%M%S").replace(tzinfo=SH_TZ)
+            start_ts = dt_obj.timestamp()
+            uid = m_fn.group(3) or f_p.name
+        else:
+            st = f_p.stat()
+            start_ts = float(getattr(st, "st_birthtime", st.st_mtime))
+            dt_obj = dt.datetime.fromtimestamp(start_ts, tz=SH_TZ)
+            uid = f_p.name
+        items_by_filename[f_p.name] = {
+            "uid": uid,
+            "filename": f_p.name,
+            "path": f_p,
+            "start_ts": start_ts,
+            "start_iso": dt_obj.isoformat(timespec="seconds"),
+            "db_duration_sec": 0.0,
+            "custom_title": "",
+            "from_db": False,
+        }
+
+    ordered = sorted(items_by_filename.values(), key=lambda x: x["start_ts"], reverse=True)
+    return "ok", ordered
+
+
+def _merge_voice_memo_state(
+    newly_synced: Dict[str, Any],
+    watermark_ts: Optional[float] = None,
+) -> None:
+    latest: Dict[str, Any] = {}
+    if STATE_PATH.exists():
+        try:
+            latest = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            latest = {}
+    if watermark_ts is not None and "voice_memos_watermark_ts" not in latest:
+        latest["voice_memos_watermark_ts"] = round(float(watermark_ts), 3)
+    if newly_synced:
+        cur_map = latest.setdefault("voice_memos_synced", {})
+        cur_map.update(newly_synced)
+    _atomic_write_json(STATE_PATH, latest)
+
+
+def sync_new_voice_memos(
+    latest_only: bool = False,
+    since_date: Optional[str] = None,
+    pull_latest_any: bool = False,
+    settings: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    if settings is None and SETTINGS_PATH.exists():
+        try:
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            settings = {}
+
+    vm_cfg = (settings or {}).get("apple_voice_memos") or {}
+    if not vm_cfg.get("enabled", True):
+        return {"status": "disabled", "imported": []}
+
+    min_dur = float(vm_cfg.get("min_duration_sec", 1.2))
+    min_age = float(vm_cfg.get("min_stable_age_sec", 8.0))
+    rec_dir = _resolve_recordings_dir(settings)
+
+    st_code, items = discover_voice_memos(recordings_dir=rec_dir, min_duration_sec=min_dur)
+    if st_code != "ok":
+        return {"status": st_code, "recordings_dir": str(rec_dir), "imported": []}
+
+    state: Dict[str, Any] = {}
+    if STATE_PATH.exists():
+        try:
+            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+
+    synced_map: Dict[str, Any] = dict(state.get("voice_memos_synced") or {})
+    now_ts = time.time()
+
+    # 首次启用时在当前时刻建立安全水线，避免把早年陈旧录音全量灌入
+    if "voice_memos_watermark_ts" not in state and not since_date and not pull_latest_any:
+        _merge_voice_memo_state({}, watermark_ts=now_ts)
+        return {
+            "status": "initialized_watermark",
+            "watermark_iso": dt.datetime.fromtimestamp(now_ts, tz=SH_TZ).isoformat(timespec="seconds"),
+            "visible_total": len(items),
+            "imported": [],
+        }
+
+    if since_date:
+        cutoff_dt = dt.datetime.strptime(since_date[:10], "%Y-%m-%d").replace(tzinfo=SH_TZ)
+        cutoff_ts = cutoff_dt.timestamp()
+    elif pull_latest_any:
+        cutoff_ts = 0.0
+    else:
+        cutoff_ts = float(state.get("voice_memos_watermark_ts") or now_ts)
+
+    candidates: List[Dict[str, Any]] = []
+    skipped_inflight = 0
+    for it in items:
+        uid = it["uid"]
+        if uid in synced_map or it["filename"] in synced_map:
+            continue
+        if it["start_ts"] < cutoff_ts:
+            continue
+        f_p: Path = it["path"]
+        if not f_p.exists():
+            # iCloud 尚未把该音频实体同步落盘，留待下一轮
+            skipped_inflight += 1
+            continue
+        f_stat = f_p.stat()
+        if f_stat.st_size < 4096 or (now_ts - f_stat.st_mtime) < min_age:
+            skipped_inflight += 1
+            continue
+        actual_dur = _probe_audio_duration(f_p)
+        if actual_dur is None or actual_dur < min_dur:
+            if actual_dur is not None and actual_dur < min_dur and (now_ts - f_stat.st_mtime) > 60:
+                # 确认为极短空白废片，记入已忽略不再反复探测
+                synced_map[uid] = {"skipped": "too_short", "filename": f_p.name}
+            else:
+                skipped_inflight += 1
+            continue
+        db_dur = float(it.get("db_duration_sec") or 0.0)
+        if db_dur > 2.0 and actual_dur < db_dur * 0.95:
+            skipped_inflight += 1
+            continue
+
+        it["actual_duration_sec"] = round(actual_dur, 3)
+        candidates.append(it)
+        if pull_latest_any:
+            break
+
+    if latest_only and candidates:
+        candidates = candidates[:1]
+
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    imported: List[Dict[str, Any]] = []
+    newly_synced: Dict[str, Any] = {}
+
+    # 按时间正序导入 inbox
+    for it in reversed(candidates):
+        uid = it["uid"]
+        src_p: Path = it["path"]
+        start_dt = dt.datetime.fromtimestamp(it["start_ts"], tz=SH_TZ)
+        title_part = f"_{it['custom_title']}" if it.get("custom_title") else ""
+        dst_name = f"{start_dt.strftime('%Y-%m-%d_%H-%M-%S')}_vm_{uid[:8]}{title_part}{src_p.suffix.lower()}"
+        dst_audio = INBOX_DIR / dst_name
+        tmp_audio = INBOX_DIR / f".{dst_name}.part"
+
+        copy_mode = _clone_or_copy(src_p, tmp_audio)
+        os.replace(tmp_audio, dst_audio)
+
+        meta_obj = {
+            "source": "apple_voice_memos",
+            "voice_memo_uuid": uid,
+            "original_filename": src_p.name,
+            "start_time": it["start_iso"],
+            "duration_ms": int(round(float(it["actual_duration_sec"]) * 1000)),
+            "custom_title": it.get("custom_title") or "",
+            "copy_mode": copy_mode,
+            "synced_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
+        }
+        dst_audio.with_suffix(".metadata.json").write_text(
+            json.dumps(meta_obj, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        newly_synced[uid] = {
+            "filename": dst_audio.name,
+            "original_filename": src_p.name,
+            "start_time": it["start_iso"],
+            "duration_sec": it["actual_duration_sec"],
+            "copy_mode": copy_mode,
+            "synced_at": meta_obj["synced_at"],
+        }
+        imported.append(
+            {
+                "uid": uid,
+                "file": str(dst_audio),
+                "start_time": it["start_iso"],
+                "duration_sec": it["actual_duration_sec"],
+                "copy_mode": copy_mode,
+                "custom_title": it.get("custom_title") or "",
+            }
+        )
+
+    if newly_synced:
+        _merge_voice_memo_state(newly_synced)
+
+    return {
+        "status": "ok",
+        "recordings_dir": str(rec_dir),
+        "imported": imported,
+        "skipped_inflight": skipped_inflight,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="从 macOS 苹果语音备忘录增量零冗余同步新录音到 inbox/")
+    ap.add_argument("--list", action="store_true", help="列出本机语音备忘录可见的有效录音（已排除回收站）")
+    ap.add_argument("--sync", action="store_true", help="增量同步水线之后的新录音进 inbox/（使用 APFS 零额外占盘克隆）")
+    ap.add_argument("--since", default=None, help="配合 --sync 指定起始日期（如 2026-12-24）回溯拉取")
+    ap.add_argument("--latest", action="store_true", help="仅同步水线之后最新一条录音")
+    ap.add_argument("--pull-latest-any", action="store_true", help="忽略初始时间水线，拉取最新一条尚未同步过的有效录音")
+    ap.add_argument("--limit", type=int, default=30, help="--list 显示条数上限")
+    args = ap.parse_args()
+
+    if args.list:
+        st, items = discover_voice_memos()
+        slim = [
+            {
+                "uid": x["uid"],
+                "filename": x["filename"],
+                "start_iso": x["start_iso"],
+                "db_duration_sec": x["db_duration_sec"],
+                "custom_title": x["custom_title"],
+                "exists_locally": x["path"].exists(),
+            }
+            for x in items[: args.limit]
+        ]
+        print(json.dumps({"status": st, "total_visible": len(items), "items": slim}, ensure_ascii=False, indent=2))
+        return 0
+    if args.sync or args.pull_latest_any:
+        res = sync_new_voice_memos(
+            latest_only=args.latest,
+            since_date=args.since,
+            pull_latest_any=args.pull_latest_any,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
