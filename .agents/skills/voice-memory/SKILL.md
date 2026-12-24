@@ -30,9 +30,10 @@ description: >-
   - **Cross-Source Overlap Protection**: If both iPhone and NotePin S record the same meeting (`>=45s` & `>=70%` wall-clock overlap), desk iPhone is kept as primary while NotePin S is preserved as `🔁[同场备份]` without generating duplicate meeting drafts.
 - **Tier 2 (`tier_2a_lecture` / `tier_2b_tutorial`) — External Talks & Hands-On Tutorials**:
   - Keeps external talks and software tutorials isolated from your core decision vault so third-party opinions never pollute your own project decisions.
-- **Tier 3 (`tier_3_personal_chat`) — Solo Ramblings (First-Class Citizen!) & Personal Conversations**:
+- **Tier 3 (`tier_3_personal_chat`) — Solo Ramblings (First-Class Citizen: Preserve the Reasoning Ladder, Never Compress Away the Process!) & Personal Conversations**:
+  - **Core Philosophy (Why We Capture Raw Voice Instead of Traditional AI Summaries)**: Ordinary AI summaries chop off your richest middle reasoning steps and leave a dry one-line conclusion — three months later before an interview or talk, your notes are empty of arguments and you still cannot explain *how* you got there. Preserving raw audio + full timestamped rambling transcripts freezes the entire reasoning ladder (`1F Conventional Intuition -> 2F-4F Middle Deduction & Personal Counterexamples -> 5F Final Judgment`), ensuring both repeatable judgment accuracy and expressive depth.
   - Distinguishes solo monologues (`solo_rambling_work` / `solo_rambling_idea`) from multi-person meetings even when you talk about work alone for minutes, tagging each entry with `📱手机` or `📌胶囊`.
-  - Rolls up daily thoughts into `ramblings/YYYY-MM-DD_每日碎碎念与闪念汇总.md` with a top **3-Line Evening Triage Card** (*Todos & Commitments / Subjective Judgments / Open Questions*) and mirrors incrementally to Obsidian `voice-inbox/ramblings/`.
+  - Rolls up daily thoughts into `ramblings/YYYY-MM-DD_每日碎碎念与闪念汇总.md` with a top **3-Line Evening Index Card** (*Todos & Commitments / Subjective Judgments / Open Questions* — serving as a retrieval signpost, never a replacement for the full reasoning timeline below) and mirrors incrementally to Obsidian `voice-inbox/ramblings/`.
 - **Tier 4 (`tier_4_ambient_delete`) & `tier_pending_calendar` (5-Lock Safety Net)**:
   - Drops pure ambient background chatter only when there is zero self-voiceprint within `±15 min`, no meeting match, and all 5 uncertainty locks pass; any uncertain clip is held safely in `tier_pending_calendar`.
 
