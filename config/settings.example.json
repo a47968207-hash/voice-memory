@@ -8,6 +8,7 @@
     "upgrade_options_comment": "首次运行会自动从 HuggingFace 缓存 MLX 8bit 权重；8GB 内存老款 M1 也可改为 Qwen3-ASR-0.6B-8bit"
   },
   "vad_and_slicing": {
+    "vad_threshold": 0.26,
     "min_speech_duration_sec": 0.45,
     "turn_silence_gap_sec": 0.75,
     "max_turn_duration_sec": 28.0,

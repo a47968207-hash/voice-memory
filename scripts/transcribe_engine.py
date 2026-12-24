@@ -263,11 +263,33 @@ class LocalVoiceEngine:
         emb = np.asarray(self.spk_extractor.compute(stream), dtype=np.float32)
         return _l2(emb)
 
+    @staticmethod
+    def _prepare_vad_waveform(waveform: np.ndarray) -> np.ndarray:
+        """
+        为 Silero VAD 生成抗瞬态敲击的 3 秒滑窗 P95 分位数自动增益副本（不影响原波形声纹提取）：
+        - 用 95% 分位数替代峰值测算增益，防止单声鼠标点击/咳嗽（占窗口 <5%）压死整段远场小音量人声放大；
+        - 仅对 p95 >= 0.004 (-48 dBFS) 且 < 0.14 的微弱人声温和放大最多 8 倍 (+18 dB)，并用 tanh 软限幅防爆音。
+        """
+        if len(waveform) == 0:
+            return waveform
+        out = waveform.copy()
+        block = 3 * SAMPLE_RATE
+        for start in range(0, len(out), block):
+            seg = out[start : start + block]
+            if len(seg) == 0:
+                continue
+            p95 = float(np.percentile(np.abs(seg), 95))
+            if 0.004 <= p95 < 0.14:
+                gain = min(8.0, 0.14 / p95)
+                out[start : start + block] = np.tanh(seg * gain).astype(np.float32)
+        return out
+
     def run_vad(self, waveform: np.ndarray) -> List[Tuple[float, float]]:
         v_set = self.settings["vad_and_slicing"]
+        vad_thresh = float(v_set.get("vad_threshold", 0.26))
         sil_cfg = sherpa_onnx.SileroVadModelConfig(
             model=str(self.vad_model_path),
-            threshold=0.45,
+            threshold=vad_thresh,
             min_silence_duration=0.35,
             min_speech_duration=float(v_set.get("min_speech_duration_sec", 0.45)),
             window_size=512,
@@ -278,11 +300,12 @@ class LocalVoiceEngine:
         )
         vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
 
+        vad_wav = self._prepare_vad_waveform(waveform)
         win = 512
-        total = len(waveform)
+        total = len(vad_wav)
         raw_segs: List[Tuple[float, float]] = []
         for idx in range(0, total, win):
-            chunk = waveform[idx : idx + win]
+            chunk = vad_wav[idx : idx + win]
             if len(chunk) < win:
                 chunk = np.pad(chunk, (0, win - len(chunk)))
             vad.accept_waveform(chunk.tolist())
@@ -870,6 +893,9 @@ class LocalVoiceEngine:
             chunk = waveform[pad_s:pad_e]
             if len(chunk) < int(0.3 * SAMPLE_RATE):
                 continue
+            c_p95 = float(np.percentile(np.abs(chunk), 95))
+            if 0.004 <= c_p95 < 0.14:
+                chunk = np.tanh(chunk * min(8.0, 0.14 / c_p95)).astype(np.float32)
             if b_idx == 1 or b_idx % 10 == 0 or b_idx == total_blocks:
                 print(
                     f"[ASR] Ep {ep.index}: block {b_idx}/{total_blocks} ({t.start_sec/60:.1f}m–{t.end_sec/60:.1f}m, {t.speaker_label})",
