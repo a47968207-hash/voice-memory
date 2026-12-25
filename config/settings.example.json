@@ -52,13 +52,15 @@
     "enabled": true,
     "recordings_dir": "~/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings",
     "min_duration_sec": 1.2,
-    "min_stable_age_sec": 8.0
+    "min_stable_age_sec": 8.0,
+    "initial_lookback_hours": 24.0
   },
   "openpin": {
     "enabled": true,
     "data_dir": "~/Library/Application Support/Plaud V2",
     "min_duration_sec": 1.2,
-    "min_stable_age_sec": 5.0
+    "min_stable_age_sec": 5.0,
+    "initial_lookback_hours": 24.0
   },
   "obsidian_sync": {
     "enabled": false,

@@ -7,7 +7,7 @@
 2. 自动识别并跳过手机上已滑入“最近删除”回收站的录音 (`ZEVICTIONDATE IS NOT NULL`)；
 3. 防 iCloud 半截同步抢跑：校验文件最后修改静置时间与 ffprobe 实际时长完整性，未传完自动留待下一轮；
 4. APFS 写时复制克隆 (`/bin/cp -c`)：在同盘 Mac 上多占物理磁盘空间为 0 MB，且绝不删改苹果语音备忘录原目录任何文件；
-5. 首次启动默认以当前时刻建立安全增量水线（不乱翻早年历史旧账），支持 `--since YYYY-MM-DD` 或 `--pull-latest-any` 按需补拉。
+5. 首次启动默认自动接管最近 24 小时内的新录音（确保新用户刚录的测试音频第一次运行就能立刻出稿，同时拦截早年陈旧录音全量灌入），更早历史支持 `--since YYYY-MM-DD` 按需补拉。
 """
 from __future__ import annotations
 
@@ -218,6 +218,7 @@ def sync_new_voice_memos(
 
     min_dur = float(vm_cfg.get("min_duration_sec", 1.2))
     min_age = float(vm_cfg.get("min_stable_age_sec", 8.0))
+    lookback_hours = float(vm_cfg.get("initial_lookback_hours", 24.0))
     rec_dir = _resolve_recordings_dir(settings)
 
     st_code, items = discover_voice_memos(recordings_dir=rec_dir, min_duration_sec=min_dur)
@@ -234,15 +235,12 @@ def sync_new_voice_memos(
     synced_map: Dict[str, Any] = dict(state.get("voice_memos_synced") or {})
     now_ts = time.time()
 
-    # 首次启用时在当前时刻建立安全水线，避免把早年陈旧录音全量灌入
+    # 首次启用时默认回看最近 24 小时建立安全水线：
+    # 既保证新用户刚录完的测试音频在第一次运行 run_batch.py 时就能直接导入出稿，又避免把手机里早年几百条陈旧录音一次性灌入
     if "voice_memos_watermark_ts" not in state and not since_date and not pull_latest_any:
-        _merge_voice_memo_state({}, watermark_ts=now_ts)
-        return {
-            "status": "initialized_watermark",
-            "watermark_iso": dt.datetime.fromtimestamp(now_ts, tz=SH_TZ).isoformat(timespec="seconds"),
-            "visible_total": len(items),
-            "imported": [],
-        }
+        init_wm = max(0.0, now_ts - max(0.0, lookback_hours) * 3600.0)
+        _merge_voice_memo_state({}, watermark_ts=init_wm)
+        state["voice_memos_watermark_ts"] = init_wm
 
     if since_date:
         cutoff_dt = dt.datetime.strptime(since_date[:10], "%Y-%m-%d").replace(tzinfo=SH_TZ)
@@ -266,7 +264,10 @@ def sync_new_voice_memos(
             skipped_inflight += 1
             continue
         f_stat = f_p.stat()
-        if f_stat.st_size < 4096 or (now_ts - f_stat.st_mtime) < min_age:
+        db_dur = float(it.get("db_duration_sec") or 0.0)
+        # 若数据库已写入明确时长，只需 1.5s 静置防写盘尾帧；若数据库尚未刷新则按完整 min_age 等待 iCloud 落盘
+        required_age = 1.5 if db_dur >= min_dur else min_age
+        if f_stat.st_size < 4096 or (now_ts - f_stat.st_mtime) < required_age:
             skipped_inflight += 1
             continue
         actual_dur = _probe_audio_duration(f_p)
@@ -277,7 +278,6 @@ def sync_new_voice_memos(
             else:
                 skipped_inflight += 1
             continue
-        db_dur = float(it.get("db_duration_sec") or 0.0)
         if db_dur > 2.0 and actual_dur < db_dur * 0.95:
             skipped_inflight += 1
             continue

@@ -1658,6 +1658,23 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
         processed_map: Dict[str, Any] = state.setdefault("processed_files", {})
 
+        # 新用户开箱首次执行 `--latest` 兜底：若尚无任何历史已处理记录且最近 24 小时内也未录新音频，自动抓取现存最新 1 条录音供体验验证
+        if (
+            latest_only
+            and not processed_map
+            and not (vm_res.get("imported") or [])
+            and not (op_res.get("imported") or [])
+        ):
+            vm_res = sync_voice_memos.sync_new_voice_memos(
+                latest_only=True, pull_latest_any=True, settings=settings
+            )
+            if not (vm_res.get("imported") or []):
+                op_res = sync_openpin.sync_new_openpin_recordings(
+                    latest_only=True, pull_latest_any=True, settings=settings
+                )
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+            processed_map = state.setdefault("processed_files", {})
+
         # 2. 可选本地外部录音导出目录搬运
         ext_sync_dir = os.environ.get("EXTERNAL_AUDIO_SYNC_DIR") or settings.get("external_audio_sync_dir")
         inbox_dir = VAULT_ROOT / "inbox"

@@ -311,6 +311,7 @@ def sync_new_openpin_recordings(
 
     min_dur = float(op_cfg.get("min_duration_sec", 1.2))
     min_age = float(op_cfg.get("min_stable_age_sec", 5.0))
+    lookback_hours = float(op_cfg.get("initial_lookback_hours", 24.0))
     base_dir = _resolve_openpin_data_dir(settings)
 
     st_code, items, rec_dirs = discover_openpin_recordings(data_dir=base_dir)
@@ -327,20 +328,11 @@ def sync_new_openpin_recordings(
     synced_map: Dict[str, Any] = dict(state.get("openpin_synced") or {})
     now_ts = time.time()
 
-    # 首次启用水线：
-    # - 若当前 OpenPin 目录尚无历史文件（刚装好待配对），将水线定在当前时刻，既拦截硬件闪存中旧日已导出过的陈年音频，又确保配对后每一条新录音自动入箱；
-    # - 若用户先用 OpenPin 录了当天测试音频再首次运行本工具，自动放行最近 24 小时内的新录音（更早历史可随时用 --since 回溯）。
+    # 首次启用默认回看最近 24 小时建立安全水线：确保新用户当天刚录并同步的测试录音首次运行即可导入，更早历史可随时用 --since 回溯
     if "openpin_watermark_ts" not in state and not since_date and not pull_latest_any:
-        init_wm = now_ts if len(items) == 0 else (now_ts - 86400.0)
+        init_wm = max(0.0, now_ts - max(0.0, lookback_hours) * 3600.0)
         _merge_openpin_state({}, watermark_ts=init_wm)
         state["openpin_watermark_ts"] = init_wm
-        if len(items) == 0:
-            return {
-                "status": "initialized_watermark",
-                "watermark_iso": dt.datetime.fromtimestamp(init_wm, tz=SH_TZ).isoformat(timespec="seconds"),
-                "data_dir": str(base_dir),
-                "imported": [],
-            }
 
     if since_date:
         cutoff_dt = dt.datetime.strptime(since_date[:10], "%Y-%m-%d").replace(tzinfo=SH_TZ)
