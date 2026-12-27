@@ -5,21 +5,29 @@ set -euo pipefail
 VAULT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$VAULT_ROOT"
 
-echo "1️⃣ 检查 FFmpeg..."
+requirements=(-r requirements.txt)
+case "${1:-}" in
+  "") ;;
+  --notepin) requirements+=(-r requirements-notepin.txt) ;;
+  --console) requirements+=(-r requirements-console.txt) ;;
+  *) echo "用法  bash scripts/setup_models.sh [--notepin|--console]" >&2; exit 2 ;;
+esac
+
+echo "1. 检查 FFmpeg"
 if ! command -v ffmpeg >/dev/null 2>&1 && [[ ! -x /opt/homebrew/bin/ffmpeg ]]; then
   echo "❌ 未检测到 ffmpeg，请先运行: brew install ffmpeg"
   exit 1
 fi
 
-echo "2️⃣ 初始化 Python 虚拟环境 (.venv)..."
+echo "2. 初始化 Python 虚拟环境"
 if [[ ! -d ".venv" ]]; then
-  python3 -m venv .venv
+  python3.12 -m venv .venv
 fi
 if command -v uv >/dev/null 2>&1; then
-  uv pip install --python .venv/bin/python -r requirements.txt
+  uv pip install --python .venv/bin/python "${requirements[@]}"
 else
   .venv/bin/python -m pip install --upgrade pip
-  .venv/bin/python -m pip install -r requirements.txt
+  .venv/bin/python -m pip install "${requirements[@]}"
 fi
 
 echo "3. 下载语音活动检测、说话人分离与声纹识别模型"
@@ -65,7 +73,7 @@ if ! verify_file "models/$segment/model.onnx" "$segment_sha"; then
   mv "$work_dir/$segment/model.onnx" "$work_dir/$segment/LICENSE" "models/$segment/"
 fi
 
-echo "4️⃣ 初始化本地私有配置目录 (config/，已设为 Git 忽略且仅当前用户可读写)..."
+echo "4. 初始化本地配置目录"
 mkdir -p config inbox archive_audio episodes meetings ramblings clips logs
 chmod 700 config
 for tpl in settings hotwords voiceprints; do
@@ -80,7 +88,22 @@ if [[ ! -f "config/pending_speakers.json" ]]; then
   chmod 600 config/pending_speakers.json
 fi
 
-echo "环境已就绪。首次转写还需要下载语音识别模型。"
+echo "5. 准备语音识别模型"
+.venv/bin/python - <<'PYTHON'
+import json
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+model = json.loads(Path("config/settings.json").read_text())["asr"]["model"]
+path = Path(model).expanduser()
+if not path.is_dir():
+    cache = Path.home() / ".cache/huggingface/hub"
+    path = Path(snapshot_download(repo_id=model, cache_dir=cache))
+if not (path / "config.json").is_file() or not any(p.is_file() for p in path.glob("*.safetensors")):
+    raise SystemExit("没有找到完整的语音识别模型，请检查 config/settings.json 中的 asr.model")
+PYTHON
+
+echo "环境已就绪。"
 echo "先用合成语音测试，无需读取个人录音。"
 echo ".venv/bin/python scripts/demo.py"
 echo "如需同步，请设置 obsidian_sync.enabled 并指定 voice_inbox_dir。"

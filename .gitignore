@@ -25,9 +25,35 @@ logs/
 config/*
 !config/*.example.json
 
+# Private hardware pairing keys, staging buffers & compiled macOS app artifacts (NEVER commit)
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.bak
+*.corrupt*
+wifi_restore*.json
+staging/
+macos/build/
+*.app/
+
 # Local/internal review drafts
 docs/*Codex评审报告*
 docs/全天录音*
 docs/项目整体技术架构与运行逻辑详解（带大白话旁注版）.md
 docs/wearable-recorder-vs-phone-memory-codex-audit.*
 models/.download.*/
+
+# Exported pairing backups, local audio and device state
+*pairing*.json
+.plaud_v2_config.json
+device_state.json
+*.m4a
+*.ogg
+*.opus
+*.wav
+*_partial.bin
+*_encrypted.bin
+*.complete.json
+*.metadata.json
+.test_credentials.json

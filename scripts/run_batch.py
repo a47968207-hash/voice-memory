@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +31,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", SCRIPT_DIR.parent))
 sys.path.insert(0, str(SCRIPT_DIR))
 
+import glossary
 import obsidian_sync
 import sync_openpin
 import sync_schedule
@@ -61,30 +63,81 @@ _LECTURE_RESCUE_TERMS = {
 }
 
 
+def _safe_read_state(path: Path) -> Dict[str, Any]:
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception as exc:
+        raise RuntimeError(f"账本文件 {path} JSON 损坏，已拒绝覆盖写入以保护历史水线: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"账本文件 {path} 顶层结构异常（非对象），已停止写入。")
+    return obj
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.name == "state.json" and path.exists() and path.stat().st_size > 0:
+        try:
+            shutil.copy2(path, path.with_suffix(".json.bak"))
+        except Exception:
+            pass
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
     os.replace(tmp, path)
 
 
+def parse_keep_days(raw_val: Any) -> Optional[int]:
+    """解析原音保留天数：None / 'forever' / '' / <=0 一律视为永久保留（返回 None，不触发任何过期清理）。"""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, str):
+        s = raw_val.strip().lower()
+        if s in ("", "forever", "permanent", "never", "infinite", "none", "null"):
+            return None
+        try:
+            val = int(s)
+        except ValueError:
+            return None
+        return val if val > 0 else None
+    if isinstance(raw_val, (int, float)):
+        val = int(raw_val)
+        return val if val > 0 else None
+    return None
+
+
 @contextmanager
-def _batch_lock():
+def _batch_lock(wait_seconds: float = 0.0):
     lock_path = VAULT_ROOT / "config" / ".batch.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     f = lock_path.open("w", encoding="utf-8")
-    try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        f.close()
-        raise RuntimeError("已有另一批 voice-memory 任务正在运行，已安全跳过本次重复触发。")
+    deadline = time.monotonic() + max(0.0, float(wait_seconds or 0.0))
+    acquired = False
+    while True:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                f.close()
+                raise RuntimeError("已有另一批 voice-memory 任务正在运行，已安全跳过本次重复触发。")
+            time.sleep(0.25)
     try:
         yield
     finally:
-        try:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        finally:
-            f.close()
+        if acquired:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            finally:
+                f.close()
 
 
 def _sha256(path: Path) -> str:
@@ -187,11 +240,10 @@ def _load_vip_map(voiceprints_db: Optional[Dict[str, Any]] = None) -> Dict[str, 
 
 def _load_enrolled_colleagues(voiceprints_db: Optional[Dict[str, Any]] = None) -> set[str]:
     db = voiceprints_db if voiceprints_db is not None else _load_voiceprints_db()
-    return {
-        name
-        for name in (db.get("speakers") or {}).keys()
-        if name != "我" and "（我）" not in name
-    }
+    path = VAULT_ROOT / "config/hotwords.json"
+    cfg = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    groups = glossary.build(cfg, db)["person_groups"]
+    return {name for name, group in groups.items() if group == cfg.get("work_group", "工作相关")}
 
 
 def _resolve_self_display_name(vp_speakers: Optional[Dict[str, Any]] = None) -> str:
@@ -254,7 +306,10 @@ def _load_extra_work_terms() -> set[str]:
     if hw_path.exists():
         try:
             data = json.loads(hw_path.read_text(encoding="utf-8"))
-            for t in (data.get("terms") or []):
+            words = glossary.build(data, _load_voiceprints_db())
+            for t in words["terms"]:
+                if words["term_groups"][t] != data.get("work_group", "工作相关"):
+                    continue
                 ts = str(t).strip()
                 if len(ts) >= 2:
                     terms.add(ts)
@@ -751,6 +806,7 @@ def _write_episode_markdown(
     ai_focus_windows: Optional[List[Tuple[dt.datetime, dt.datetime]]] = None,
     capture_source: str = "",
     duplicate_of_episode: str = "",
+    manual_tier_override: bool = False,
 ) -> Path:
     date_str = ep.wall_start.strftime("%Y-%m-%d")
     hm_start = ep.wall_start.strftime("%H%M")
@@ -840,6 +896,7 @@ def _write_episode_markdown(
         f'hardware_pins_count: {len(pins)}',
         f'tier: "{tier}"',
         f'episode_kind: "{ep_kind}"',
+        f'manual_tier_override: {"true" if manual_tier_override else "false"}',
         f'crystallized: {"true" if crystallized_init else "false"}',
         f'auto_ignored_tier3: {"true" if (drop_t4 or bool(duplicate_of_episode)) else "false"}',
         "shareable: false",
@@ -1248,12 +1305,18 @@ def _auto_build_three_line_card(entries: List[Tuple[str, Path, Dict[str, Any], s
     )
 
 
-def refresh_daily_ramblings_md() -> List[Path]:
-    """
-    把所有档位 3（本人独白碎碎念 + 我参与的日常交谈）切片按天自动聚合成一页收件箱文档：
-    - 若收件箱顶部含 `<!-- AI_LOCKED -->`（Agent 深度精修过），完整保留不覆盖；否则自动按最新全天碎碎念刷新三行简报；
-    - 明确区分 `[💼 独白·工作复盘与思考]`、`[💡 独白·灵感与个人待办]` 与 `[🗣️ 我参与的日常交谈]`。
-    """
+def recording_id(filename: str) -> str:
+    return hashlib.sha256(filename.encode()).hexdigest()[:12]
+
+
+def _note_text(value: str) -> str:
+    return re.sub(r"([\\*_<>\[\]`#|])", r"\\\1", " ".join(value.split()))
+
+
+def refresh_daily_ramblings_md(day: Optional[str] = None) -> List[Path]:
+    """按录音日期整理逐字稿，保留已锁定的摘要及手动编辑的笔记。"""
+    sessions = _safe_read_state(VAULT_ROOT / "config/sessions.json")
+    previous = set(_safe_read_state(VAULT_ROOT / "config/organizer.json").get("existing", []))
     ep_dir = VAULT_ROOT / "episodes"
     ram_dir = VAULT_ROOT / "ramblings"
     if not ep_dir.exists():
@@ -1266,6 +1329,8 @@ def refresh_daily_ramblings_md() -> List[Path]:
             continue
         d_str = str(meta.get("date") or epf.name[:10])[:10]
         if not re.match(r"^20\d{2}-\d{2}-\d{2}$", d_str):
+            continue
+        if day and d_str != day:
             continue
         w_start = str(meta.get("wall_start") or epf.name)
         dialogue_lines = _extract_dialogue_body(full_body).strip()
@@ -1286,6 +1351,7 @@ def refresh_daily_ramblings_md() -> List[Path]:
 
         solo_cnt = 0
         chat_cnt = 0
+        has_summary = False
         sec_lines: List[str] = []
         for idx_e, (_, epf, meta, dlg) in enumerate(entries, 1):
             kind = str(meta.get("episode_kind") or "")
@@ -1313,6 +1379,21 @@ def refresh_daily_ramblings_md() -> List[Path]:
             src_badge = _format_source_badge(_infer_meta_capture_source(meta))
             src_prefix = f"{src_badge} · " if src_badge else ""
             raw_rel = str(meta.get("raw_audio_path") or "")
+            entry = sessions.get(epf.name, {})
+            agent = entry.get("agent", {})
+            if epf.name not in previous and all(agent.get(k) for k in ("title", "summary", "category")):
+                has_summary = True
+                title = _note_text(entry.get("title") or agent["title"])
+                summary = _note_text(entry.get("summary", agent["summary"]))
+                category = _note_text(entry.get("category") or agent["category"])
+                sec_lines.extend([
+                    f"## {title}", "",
+                    f"{ws} · {category} · {src_badge}{pin_str} ^voice-{recording_id(epf.name)}", "",
+                    summary, "",
+                    f"<!-- episodes/{epf.name} -->", "",
+                    dlg, "",
+                ])
+                continue
             sec_lines.extend(
                 [
                     f"### {idx_e}. `{ws}–{we}` [{src_prefix}{badge}]（有效语音 `{dur_s:.1f}s`{pin_str}）",
@@ -1323,6 +1404,8 @@ def refresh_daily_ramblings_md() -> List[Path]:
                 ]
             )
 
+        show_highlights = (not has_summary or "<!-- AI_LOCKED -->" in preserved_distill
+                           or "`[" in preserved_distill)
         doc_lines = [
             "---",
             f'date: "{d_str}"',
@@ -1333,18 +1416,13 @@ def refresh_daily_ramblings_md() -> List[Path]:
             "shareable: false",
             "---",
             "",
-            f"# {d_str} 每日语音笔记（共 {len(entries)} 段：独白 {solo_cnt} / 交谈 {chat_cnt}）",
+            f"# {d_str} 每日语音笔记" if has_summary else f"# {d_str} 每日语音笔记（共 {len(entries)} 段：独白 {solo_cnt} / 交谈 {chat_cnt}）",
             "",
             "> 以下内容由录音转写，仅供查阅。请在单独的笔记中添加批注。程序会重新生成本地汇总，Obsidian 中有手动修改的副本会保留。",
             "",
-            "## 一、录音要点",
-            "",
-            preserved_distill,
-            "",
-            "---",
-            "",
-            "## 二、按时间查看原话",
-            "",
+            *([] if not show_highlights else [
+                "## 一、录音要点", "", preserved_distill, "", "---", "", "## 二、按时间查看原话", "",
+            ]),
             *sec_lines,
         ]
         _write_if_changed(out_p, "\n".join(doc_lines).rstrip() + "\n")
@@ -1373,6 +1451,21 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) ->
 
     ram_files = sorted((VAULT_ROOT / "ramblings").glob("*.md"), reverse=True)
     mt_files = sorted((VAULT_ROOT / "meetings").glob("*.md"), reverse=True)
+    ep_files_for_sync: List[Tuple[str, Path]] = []
+    ep_titles_for_overview: List[Tuple[str, str]] = []
+    ep_dir = VAULT_ROOT / "episodes"
+    if ep_dir.exists():
+        for epf in sorted(ep_dir.glob("*.md"), reverse=True):
+            emeta, _ = _parse_frontmatter(epf)
+            etier = str(emeta.get("tier") or "")
+            ekind = str(emeta.get("episode_kind") or "")
+            if ekind == "personal_rehab_session" or etier in ("tier_4_ambient_delete", "tier_3_personal_chat"):
+                continue
+            if emeta.get("duplicate_of_episode"):
+                continue
+            if etier in ("tier_1_decision", "tier_2a_lecture", "tier_2b_tutorial"):
+                ep_files_for_sync.append((f"transcripts/{epf.name}", epf))
+                ep_titles_for_overview.append((epf.stem, epf.name))
 
     overview = [
         "# 语音收件箱",
@@ -1386,7 +1479,7 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) ->
         for rf in ram_files[:30]:
             overview.append(f"- [{rf.stem}](./ramblings/{rf.name})")
     else:
-        overview.append("- *（暂无碎碎念记录：用 iPhone 语音备忘录随口录一段想法，同步回 Mac 后自动出现在此）*")
+        overview.append("- *（暂无碎碎念记录：用 iPhone 语音备忘录或 NotePin S 随口录一段想法，同步回 Mac 后自动出现在此）*")
 
     overview.extend(["", "## 二、📋 会议与即兴工作讨论纪要草稿（含本地声纹识别）", ""])
     if mt_files:
@@ -1395,8 +1488,19 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) ->
     else:
         overview.append("- *（暂无会议记录）*")
 
+    overview.extend(["", "## 三、🎙️ 会议与课程完整带时间戳逐字稿", ""])
+    if ep_titles_for_overview:
+        for stem, fname in ep_titles_for_overview[:40]:
+            overview.append(f"- [{stem}](./transcripts/{fname})")
+    else:
+        overview.append("- *（暂无会议或课程完整逐字稿）*")
+
     return obsidian_sync.publish(
-        VAULT_ROOT, inbox_root, "00-语音收件箱（手机Mac全端同步）.md", "\n".join(overview) + "\n"
+        VAULT_ROOT,
+        inbox_root,
+        "00-语音收件箱（手机Mac全端同步）.md",
+        "\n".join(overview) + "\n",
+        extra_items=ep_files_for_sync,
     )
 
 
@@ -1428,9 +1532,16 @@ def backfill_pending_intranet_episodes(
     sched_cache_by_date: Dict[str, Dict[str, Any]] = {}
     updated = 0
     deleted_raw_candidates: List[str] = []
+    if state is None:
+        state_p = VAULT_ROOT / "config" / "state.json"
+        state = _safe_read_state(state_p) if state_p.exists() else {}
+    manual_overrides: Dict[str, Any] = (state or {}).get("manual_tier_overrides") or {}
 
     for epf in sorted(ep_dir.glob("*.md")):
         meta, full_body = _parse_frontmatter(epf)
+        ep_id_val = str(meta.get("episode_id") or "")
+        if meta.get("manual_tier_override") is True or ep_id_val in manual_overrides or epf.stem in manual_overrides:
+            continue
         cur_tier = str(meta.get("tier") or "")
         if meta.get("calendar_status") != "pending_intranet" and cur_tier != "tier_pending_calendar":
             continue
@@ -1440,7 +1551,7 @@ def backfill_pending_intranet_episodes(
         if rec_date not in sched_cache_by_date:
             sched_cache_by_date[rec_date] = sync_schedule.get_schedule_for_date(rec_date)
         sched = sched_cache_by_date[rec_date]
-        if sched.get("status") in ("offline_no_cache", "cached_offline"):
+        if sched.get("status") in ("offline_no_cache", "cached_offline", "unconfigured"):
             continue
 
         try:
@@ -1481,13 +1592,16 @@ def backfill_pending_intranet_episodes(
             time_source=str(meta.get("time_anchor_source") or "filename_pattern"),
         )
 
-        # 只有真正通过安全门禁且放开物理删除开关时，才在 backfill 中清理档位 4 杂音；试跑期内保留原音但隐藏或归档
+        # 仅在显式开启 tier4_physical_delete_enabled 且非 dry_run_purge 时才物理删除档位 4 切片；默认保留转写稿并更新档位标记
         if drop_t4:
-            epf.unlink(missing_ok=True)
-            if raw_rel:
-                deleted_raw_candidates.append(raw_rel)
-            updated += 1
-            continue
+            if phys_del_enabled:
+                epf.unlink(missing_ok=True)
+                if raw_rel:
+                    deleted_raw_candidates.append(raw_rel)
+                updated += 1
+                continue
+            new_tier = "tier_4_ambient_delete"
+            new_cryst = True
 
         was_crystallized = meta.get("crystallized") is True
         final_cryst = True if was_crystallized else new_cryst
@@ -1508,7 +1622,8 @@ def backfill_pending_intranet_episodes(
         if re.search(r'^episode_kind:\s*".*"$', txt, flags=re.M):
             txt = re.sub(r'^episode_kind:\s*".*"$', f'episode_kind: "{new_ep_kind}"', txt, count=1, flags=re.M)
         txt = re.sub(r'^crystallized:\s*.*$', f'crystallized: {"true" if final_cryst else "false"}', txt, count=1, flags=re.M)
-        txt = re.sub(r'^auto_ignored_tier3:\s*.*$', "auto_ignored_tier3: false", txt, count=1, flags=re.M)
+        auto_ign_str = "true" if new_tier == "tier_4_ambient_delete" else "false"
+        txt = re.sub(r'^auto_ignored_tier3:\s*.*$', f"auto_ignored_tier3: {auto_ign_str}", txt, count=1, flags=re.M)
         if ev:
             ppl = "、".join(ev.get("participants") or []) or "未列出"
             room = ev.get("room") or "未标会议室"
@@ -1554,12 +1669,15 @@ def backfill_pending_intranet_episodes(
     return updated
 
 
-def purge_expired_raw_audio(keep_days: int, state: Dict[str, Any], dry_run: bool = False) -> Dict[str, List[str]]:
+def purge_expired_raw_audio(keep_days: Optional[int], state: Dict[str, Any], dry_run: bool = False) -> Dict[str, List[str]]:
     """
     安全清理满 keep_days 天且满足全部保护条件的旧原音：
-    - 优先按账本 `processed_at` 计算是否满 30 天（防止导入数月前的老录音当天就被立即删掉）；
-    - 若原音处于 `in_progress`、待核实暂存 (`tier_pending_calendar`)、或任一切片为 `crystallized: false`，一律锁住不删。
+    - keep_days 为 None 或 <= 0 时代表永久保留原音，直接跳过不做任何删除；
+    - 优先按账本 `processed_at` 计算是否满期（防止导入数月前的老录音当天就被立即删掉）；
+    - 若原音处于 `in_progress`、待核实暂存 (`tier_pending_calendar`)、或任一切片为 `crystallized: false`，一律保留不删。
     """
+    if keep_days is None or keep_days <= 0:
+        return {"removed": [], "candidates": []}
     arch_dir = VAULT_ROOT / "archive_audio"
     if not arch_dir.exists():
         return {"removed": [], "candidates": []}
@@ -1631,15 +1749,21 @@ def _collect_pending_intranet_dates() -> List[str]:
     return sorted(dates)
 
 
-def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: bool = False) -> Dict[str, Any]:
-    with _batch_lock():
+def run_pipeline(
+    force: bool = False,
+    latest_only: bool = False,
+    dry_run_purge: bool = False,
+    wait_lock_seconds: float = 0.0,
+    notepin_only: bool = False,
+) -> Dict[str, Any]:
+    with _batch_lock(wait_seconds=wait_lock_seconds):
         settings = json.loads((VAULT_ROOT / "config" / "settings.json").read_text(encoding="utf-8"))
         state_path = VAULT_ROOT / "config" / "state.json"
 
-        # 1. 先从本机苹果语音备忘录与本机 OpenPin 直连目录同步新录音（APFS 零双倍占盘克隆），随后重读最新 state.json
-        vm_res = sync_voice_memos.sync_new_voice_memos(latest_only=latest_only, settings=settings)
-        op_res = sync_openpin.sync_new_openpin_recordings(latest_only=latest_only, settings=settings)
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        # 1. 先从本机苹果语音备忘录与本机 NotePin S 直连目录同步新录音（APFS 零双倍占盘克隆），随后安全重读最新 state.json
+        vm_res = {"status": "skipped"} if notepin_only else sync_voice_memos.sync_new_voice_memos(latest_only=latest_only, settings=settings)
+        op_res = sync_openpin.sync_new_openpin_recordings(latest_only=latest_only, settings=settings, verified_only=notepin_only)
+        state = _safe_read_state(state_path)
         processed_map: Dict[str, Any] = state.setdefault("processed_files", {})
 
         for directory in ("episodes", "meetings"):
@@ -1649,7 +1773,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         ext_sync_dir = os.environ.get("EXTERNAL_AUDIO_SYNC_DIR") or settings.get("external_audio_sync_dir")
         inbox_dir = VAULT_ROOT / "inbox"
         inbox_dir.mkdir(parents=True, exist_ok=True)
-        if ext_sync_dir and Path(ext_sync_dir).exists():
+        if not notepin_only and ext_sync_dir and Path(ext_sync_dir).exists():
             for src in Path(ext_sync_dir).rglob("*"):
                 if src.is_file() and src.suffix.lower() in AUDIO_EXTS:
                     src_hash = _sha256(src)
@@ -1677,6 +1801,9 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         inbox_files = sorted(
             p for p in inbox_dir.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTS
         )
+        if notepin_only:
+            inbox_files = [p for p in inbox_files if _read_sidecar_capture_source(p) == "openpin_notepin_s"]
+            resume_queue = [r for r in resume_queue if _read_sidecar_capture_source(r[1]) == "openpin_notepin_s"]
         if latest_only and len(inbox_files) > 1:
             inbox_files = [max(inbox_files, key=lambda x: resolve_recording_start(x)[0])]
         elif len(inbox_files) > 1:
@@ -1690,15 +1817,43 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
 
         work_items: List[Tuple[str, Path, bool]] = list(resume_queue)
         seen_hashes = {h for h, _, _ in resume_queue}
+        restored_missing_archives = False
         for p in inbox_files:
             f_hash = _sha256(p)
             if f_hash in seen_hashes:
                 continue
             existing = processed_map.get(f_hash) or {}
             if existing.get("status") == "done" and not force:
-                p.unlink(missing_ok=True)
+                arch_rel = str(existing.get("archived_path") or "").strip()
+                arch_exists = bool(arch_rel) and (VAULT_ROOT / arch_rel).exists()
+                if arch_exists or bool(existing.get("purged_tier4_only")):
+                    p.unlink(missing_ok=True)
+                    p.with_suffix(".metadata.json").unlink(missing_ok=True)
+                else:
+                    # 账本记录为 done 但归档原音缺失：用 inbox 副本原地恢复归档，绝不误删唯一原音
+                    rec_start_r, _ = resolve_recording_start(p)
+                    rec_date_r = rec_start_r.strftime("%Y-%m-%d")
+                    if arch_rel:
+                        dst_arch = VAULT_ROOT / arch_rel
+                    else:
+                        dst_arch = (
+                            VAULT_ROOT
+                            / "archive_audio"
+                            / rec_date_r
+                            / f"{rec_start_r.strftime('%H%M%S')}_{f_hash[:8]}_{p.name}"
+                        )
+                    dst_arch.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(p), str(dst_arch))
+                    meta_side = p.with_suffix(".metadata.json")
+                    if meta_side.exists():
+                        shutil.move(str(meta_side), str(dst_arch.with_suffix(".metadata.json")))
+                    existing["archived_path"] = str(dst_arch.relative_to(VAULT_ROOT))
+                    restored_missing_archives = True
                 continue
             work_items.append((f_hash, p, False))
+            seen_hashes.add(f_hash)
+        if restored_missing_archives:
+            _atomic_write_json(state_path, state)
 
         today_str = dt.datetime.now(SH_TZ).strftime("%Y-%m-%d")
         pending_dates = _collect_pending_intranet_dates()
@@ -1706,13 +1861,13 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
             today_str, prefer_cache_only=(len(work_items) == 0 and not pending_dates)
         )
 
-        # 无新音频时：若有历史断网待查切片依然尝试联网补查，然后做 30 天安全清理再退出
+        # 无新音频时：若有历史断网待查切片依然尝试联网补查，然后按保留策略检查后再退出
         if not work_items:
             backfilled_cnt = 0
             if pending_dates:
                 engine = LocalVoiceEngine(settings)
                 backfilled_cnt = backfill_pending_intranet_episodes(engine, settings, state=state, dry_run_purge=dry_run_purge)
-            keep_days = int(settings["retention"].get("raw_audio_keep_days", 30))
+            keep_days = parse_keep_days((settings.get("retention") or {}).get("raw_audio_keep_days", "forever"))
             purge_info = purge_expired_raw_audio(keep_days, state, dry_run=dry_run_purge)
             refresh_daily_ramblings_md()
             refresh_index_md()
@@ -1720,6 +1875,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
             out_idle: Dict[str, Any] = {
                 "status": "no_new_audio",
                 "apple_voice_memos_sync": vm_res.get("status"),
+                "apple_read_check": vm_res.get("read_check"),
                 "openpin_notepin_sync": op_res.get("status"),
                 "obsidian_inbox_sync": obs_sync.get("status"),
                 "obsidian_sync_details": obs_sync,
@@ -1745,7 +1901,10 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         pend_path = VAULT_ROOT / "config" / "pending_speakers.json"
         pend_data = json.loads(pend_path.read_text(encoding="utf-8"))
         pending_list: List[Dict[str, Any]] = pend_data.setdefault("pending", [])
-        hotwords_cfg = json.loads((VAULT_ROOT / "config" / "hotwords.json").read_text(encoding="utf-8"))
+        hotwords_cfg = glossary.build(
+            json.loads((VAULT_ROOT / "config" / "hotwords.json").read_text(encoding="utf-8")),
+            voiceprints_db,
+        )
 
         # Phase 1：全批次统一解码、VAD、切场、防冲淡声纹、ASR 转写（先记账后移入归档，保住所有上下文再统一定档）
         prepared_files: List[Dict[str, Any]] = []
@@ -1836,25 +1995,38 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
             ep_summaries = []
             dropped_tier4_count = 0
             saw_uncertainty = skipped_short_speech
+            manual_overrides_map: Dict[str, Any] = state.get("manual_tier_overrides") or {}
 
             for ep in episodes:
                 pins, has_unparsed_pins = _read_sidecar_pins(archived_audio, ep)
                 if has_unparsed_pins:
                     saw_uncertainty = True
                 near_self = _is_near_self_voice(ep, self_windows, max_gap_sec=near_win_sec)
-                tier_tuple = _classify_episode_tier(
-                    ep,
-                    vip_map_batch,
-                    pins,
-                    settings,
-                    near_self=near_self,
-                    extra_terms=extra_terms,
-                    enrolled_colleagues=colleagues_batch,
-                    sched_status=sched_status,
-                    has_unparsed_pins=has_unparsed_pins,
-                    time_source=time_source,
-                    skipped_short_speech=skipped_short_speech,
-                )
+                ep_id_cand = f"{ep.wall_start.strftime('%Y-%m-%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}"
+                span_override_key = f"{f_hash}:{int(round(ep.raw_start_sec))}"
+                ov_entry = manual_overrides_map.get(ep_id_cand) or manual_overrides_map.get(span_override_key)
+                is_manual_ov = isinstance(ov_entry, dict) and bool(ov_entry.get("tier"))
+                if is_manual_ov:
+                    ov_tier = str(ov_entry["tier"])
+                    tier_tuple = (
+                        ov_tier,
+                        bool(ov_entry.get("crystallized", ov_tier == "tier_4_ambient_delete")),
+                        False,
+                    )
+                else:
+                    tier_tuple = _classify_episode_tier(
+                        ep,
+                        vip_map_batch,
+                        pins,
+                        settings,
+                        near_self=near_self,
+                        extra_terms=extra_terms,
+                        enrolled_colleagues=colleagues_batch,
+                        sched_status=sched_status,
+                        has_unparsed_pins=has_unparsed_pins,
+                        time_source=time_source,
+                        skipped_short_speech=skipped_short_speech,
+                    )
                 tier_val, _, drop_t4 = tier_tuple
                 if tier_val == "tier_pending_calendar":
                     saw_uncertainty = True
@@ -1880,6 +2052,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
                     ai_focus_windows=ai_focus,
                     capture_source=capture_source,
                     duplicate_of_episode=dup_of,
+                    manual_tier_override=is_manual_ov,
                 )
                 touched_files = [str(ep_md.relative_to(VAULT_ROOT))]
                 mt_md = None
@@ -1956,7 +2129,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
             )
 
         backfilled_cnt = backfill_pending_intranet_episodes(engine, settings, state=state, dry_run_purge=dry_run_purge)
-        keep_days = int(settings["retention"].get("raw_audio_keep_days", 30))
+        keep_days = parse_keep_days((settings.get("retention") or {}).get("raw_audio_keep_days", "forever"))
         purge_info = purge_expired_raw_audio(keep_days, state, dry_run=dry_run_purge)
         ram_written = refresh_daily_ramblings_md()
         refresh_index_md()
@@ -1965,6 +2138,7 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
         out_done: Dict[str, Any] = {
             "status": "processed",
             "apple_voice_memos_sync": vm_res,
+            "apple_read_check": vm_res.get("read_check"),
             "openpin_notepin_sync": op_res,
             "obsidian_inbox_sync": obs_sync,
             "obsidian_sync_details": obs_sync,
@@ -1981,11 +2155,31 @@ def run_pipeline(force: bool = False, latest_only: bool = False, dry_run_purge: 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="在本地转写录音、识别说话人并整理笔记")
+    parser.add_argument("--notepin-only", action="store_true", help="仅处理本机已校验的胶囊录音")
     parser.add_argument("--force", action="store_true", help="忽略去重账本强制重跑 inbox 中的音频")
     parser.add_argument("--latest", action="store_true", help="在配置的时间范围内处理最新一条录音")
-    parser.add_argument("--dry-run-purge", action="store_true", help="仅预览可清理的 30 天过期原音及档位4拟删除结果，不执行实际删除")
+    parser.add_argument("--dry-run-purge", action="store_true", help="仅预览可清理的过期原音及档位4拟删除结果，不执行实际删除")
+    parser.add_argument("--wait-lock-seconds", type=float, default=0.0, help="遇到并发批处理锁时的最长等待秒数")
     args = parser.parse_args()
-    res = run_pipeline(force=args.force, latest_only=args.latest, dry_run_purge=args.dry_run_purge)
+    res = run_pipeline(
+        force=args.force,
+        notepin_only=args.notepin_only,
+        latest_only=args.latest,
+        dry_run_purge=args.dry_run_purge,
+        wait_lock_seconds=args.wait_lock_seconds,
+    )
+    if not args.notepin_only:
+        def status(name):
+            item = res.get(name)
+            return item.get("status") if isinstance(item, dict) else item
+        _atomic_write_json(VAULT_ROOT / "config/last_sources.json", {
+            "checked_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
+            "apple": status("apple_voice_memos_sync"),
+            "apple_read_check": res.get("apple_read_check"),
+            "pin": status("openpin_notepin_sync"),
+            "notes": status("obsidian_inbox_sync"),
+            "processed": res.get("files_processed", 0)
+        })
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sync = res.get("obsidian_sync_details", {})
     return 1 if sync.get("status") in {"error", "invalid_target", "not_configured", "parent_not_mounted"} else 0

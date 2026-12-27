@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>Voice Memory</string>
+  <key>CFBundleExecutable</key>
+  <string>VoiceMemory</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.antigravity.voice-memory</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Voice Memory</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>2.2.0</string>
+  <key>CFBundleVersion</key>
+  <string>220</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Voice Memory 需要通过蓝牙直连你的 Plaud NotePin S 随身录音胶囊，在本机离线同步录音文件，全程不经过任何云端。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Voice Memory 需要使用麦克风在本机离线录制 10 秒个人声纹样本，音频与声纹仅保存在你的 Mac 本地。</string>
+</dict>
+</plist>

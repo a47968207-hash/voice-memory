@@ -182,21 +182,33 @@ def discover_voice_memos(
     return "ok", ordered
 
 
+def _safe_read_state(path: Path) -> Dict[str, Any]:
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception as exc:
+        raise RuntimeError(f"账本文件 {path} JSON 损坏，已拒绝覆盖写入以保护历史水线: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"账本文件 {path} 顶层结构异常（非对象），已停止写入。")
+    return obj
+
+
 def _merge_voice_memo_state(
     newly_synced: Dict[str, Any],
     watermark_ts: Optional[float] = None,
 ) -> None:
-    latest: Dict[str, Any] = {}
-    if STATE_PATH.exists():
-        try:
-            latest = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            latest = {}
+    latest = _safe_read_state(STATE_PATH)
     if watermark_ts is not None and "voice_memos_watermark_ts" not in latest:
         latest["voice_memos_watermark_ts"] = round(float(watermark_ts), 3)
     if newly_synced:
         cur_map = latest.setdefault("voice_memos_synced", {})
         cur_map.update(newly_synced)
+    if STATE_PATH.exists() and STATE_PATH.stat().st_size > 0:
+        shutil.copy2(STATE_PATH, STATE_PATH.with_suffix(".json.bak"))
     _atomic_write_json(STATE_PATH, latest)
 
 
@@ -225,12 +237,7 @@ def sync_new_voice_memos(
     if st_code != "ok":
         return {"status": st_code, "recordings_dir": str(rec_dir), "imported": []}
 
-    state: Dict[str, Any] = {}
-    if STATE_PATH.exists():
-        try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            state = {}
+    state = _safe_read_state(STATE_PATH)
 
     synced_map: Dict[str, Any] = dict(state.get("voice_memos_synced") or {})
     now_ts = time.time()
@@ -250,16 +257,47 @@ def sync_new_voice_memos(
     else:
         cutoff_ts = float(state.get("voice_memos_watermark_ts") or now_ts)
 
+    # 同一文件可能在数据库同步完成前按文件名导入，完成后按 Apple 的标识符出现。
+    filenames = {v.get("original_filename") for v in synced_map.values() if isinstance(v, dict)}
+
+    def tracked(item):
+        return (item["uid"] in synced_map or item["filename"] in synced_map
+                or item["filename"] in filenames)
+
+    visible = [x for x in items if x["path"].is_file() and not x["path"].is_symlink()]
+    known = [x for x in visible if tracked(x)]
+    older = [x for x in visible if x["start_ts"] < cutoff_ts and not tracked(x)]
+    sample = next(iter(known), None)
+    info = {
+        "listed": len(items), "local": len(visible), "tracked": len(known),
+        "before_start": len(older),
+        "known_audio_seconds": _probe_audio_duration(sample["path"]) if sample else None,
+    }
+    # 仅在请求检查时逐个读取音频头。检查结果只保留统计信息。
+    request = STATE_PATH.with_name("apple_read_check.request")
+    if request.is_file():
+        durations = {x["path"]: _probe_audio_duration(x["path"]) for x in visible}
+        report = {
+            **info, "checked_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
+            "readable": sum(bool(d and d > 0) for d in durations.values()),
+            "shorter_than_expected": sum(
+                0 < (durations[x["path"]] or 0) < 0.95 * (x.get("db_duration_sec") or 0)
+                for x in visible),
+            "before_start_seconds": round(sum(durations[x["path"]] or 0 for x in older), 2),
+        }
+        _atomic_write_json(STATE_PATH.with_name("apple_read_check.json"), report)
+        request.unlink(missing_ok=True)
+    ignored = {}
     candidates: List[Dict[str, Any]] = []
     skipped_inflight = 0
     for it in items:
         uid = it["uid"]
-        if uid in synced_map or it["filename"] in synced_map:
+        if tracked(it):
             continue
         if it["start_ts"] < cutoff_ts:
             continue
         f_p: Path = it["path"]
-        if not f_p.exists():
+        if not f_p.is_file() or f_p.is_symlink():
             # iCloud 尚未把该音频实体同步落盘，留待下一轮
             skipped_inflight += 1
             continue
@@ -274,7 +312,7 @@ def sync_new_voice_memos(
         if actual_dur is None or actual_dur < min_dur:
             if actual_dur is not None and actual_dur < min_dur and (now_ts - f_stat.st_mtime) > 60:
                 # 确认为极短空白废片，记入已忽略不再反复探测
-                synced_map[uid] = {"skipped": "too_short", "filename": f_p.name}
+                ignored[uid] = {"skipped": "too_short", "original_filename": f_p.name}
             else:
                 skipped_inflight += 1
             continue
@@ -340,14 +378,15 @@ def sync_new_voice_memos(
             }
         )
 
-    if newly_synced:
-        _merge_voice_memo_state(newly_synced)
+    if newly_synced or ignored:
+        _merge_voice_memo_state({**newly_synced, **ignored})
 
     return {
         "status": "ok",
         "recordings_dir": str(rec_dir),
         "imported": imported,
         "skipped_inflight": skipped_inflight,
+        "read_check": {**info, "imported": len(imported), "waiting": skipped_inflight},
     }
 
 

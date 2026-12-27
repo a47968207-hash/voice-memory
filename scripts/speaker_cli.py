@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import sherpa_onnx
+import glossary
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().parent.parent))
@@ -87,6 +88,7 @@ def _save_speaker_embedding(
 ) -> Dict:
     db = json.loads(VOICEPRINTS_PATH.read_text(encoding="utf-8"))
     speakers = db.setdefault("speakers", {})
+    name = glossary.canonical_name(name, speakers)
     now_s = dt.datetime.now(SH_TZ).isoformat(timespec="seconds")
 
     if name in speakers:
@@ -124,15 +126,6 @@ def _save_speaker_embedding(
         }
 
     VOICEPRINTS_PATH.write_text(json.dumps(db, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    # 同步把人名加入热词本（排除“我”）
-    if name != "我" and HOTWORDS_PATH.exists():
-        hw = json.loads(HOTWORDS_PATH.read_text(encoding="utf-8"))
-        people = hw.setdefault("people", [])
-        if name not in people:
-            people.append(name)
-            hw["updated_at"] = now_s
-            HOTWORDS_PATH.write_text(json.dumps(hw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     return speakers[name]
 
@@ -248,7 +241,7 @@ def cmd_enroll(
         json.dumps(
             {
                 "ok": True,
-                "enrolled": name,
+                "enrolled": entry.get("name", name),
                 "duration_sec": round(dur, 1),
                 "samples_count": entry["samples_count"],
                 "vip_alert": bool(entry.get("vip_alert", False)),
@@ -308,6 +301,7 @@ def cmd_confirm(
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
 ) -> int:
+    real_name = glossary.canonical_name(real_name, json.loads(VOICEPRINTS_PATH.read_text()).get("speakers", {}))
     pend_data = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
     pending_list = pend_data.get("pending") or []
     target = None

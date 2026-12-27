@@ -7,7 +7,7 @@ Apple Silicon 本地语音切片、中文声纹认人与 Qwen3-ASR 转写引擎 
    但每一句发言都严格锚定“开录起点 + 原音偏移秒数 = 真实墙上几点几分几秒”，绝不因去静音导致时间前移。
 2. 抢话防粘连 + 跨场声纹预填：用中文 3D-Speaker CAM++ (192维) 检测说话人切换，场内聚类后比对本机熟人声纹库；
    仅在直接余弦相似度达标（>=0.64 且领先第二名 >=0.03）时才自动填真名，取消远场相对分兜底，宁留未标记也绝不误认陌生人。
-3. 日程前置喂热词：先匹配本地日历日程缓存，把本场会议主题、参会人真名与领域词表一并喂给 Qwen3-ASR-1.7B-8bit (MLX)。
+3. 日程前置喂热词：先匹配本地日历日程缓存，把本场会议主题、已登记声纹的姓名与专业术语一并喂给 Qwen3-ASR-1.7B-8bit (MLX)。
 """
 from __future__ import annotations
 
@@ -22,8 +22,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+# 默认锁定 HuggingFace 纯离线无遥测模式，杜绝日常转写发起任何外部联网探测
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
 import numpy as np
 import sherpa_onnx
+
+import glossary
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().parent.parent))
@@ -241,10 +247,39 @@ class LocalVoiceEngine:
     @property
     def asr_model(self):
         if self._asr_model is None:
+            asr_cfg = self.settings.get("asr") or {}
+            if asr_cfg.get("offline_only", True):
+                os.environ["HF_HUB_OFFLINE"] = "1"
+                os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
             from mlx_audio.stt.utils import load_model
 
-            model_id = self.settings["asr"]["model"]
-            self._asr_model = load_model(model_id)
+            model_id = str(asr_cfg["model"]).strip()
+            resolved_path: Optional[Path] = None
+            cand = Path(model_id).expanduser()
+            if cand.exists():
+                resolved_path = cand.resolve()
+            elif "/" in model_id:
+                hub_dir = (
+                    Path.home()
+                    / ".cache"
+                    / "huggingface"
+                    / "hub"
+                    / f"models--{model_id.replace('/', '--')}"
+                    / "snapshots"
+                )
+                if hub_dir.exists():
+                    snaps = sorted(
+                        (p for p in hub_dir.iterdir() if p.is_dir() and (p / "config.json").exists()),
+                        key=lambda x: x.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if snaps:
+                        resolved_path = snaps[0]
+            if asr_cfg.get("offline_only", True) and resolved_path is None:
+                raise RuntimeError(
+                    f"本地未找到离线语音模型快照 ({model_id})。请先执行 scripts/setup_models.sh 下载模型后再离线运行。"
+                )
+            self._asr_model = load_model(str(resolved_path or model_id))
         return self._asr_model
 
     def compute_embedding(self, samples: np.ndarray) -> Optional[np.ndarray]:
@@ -841,16 +876,12 @@ class LocalVoiceEngine:
         waveform: np.ndarray,
         hotwords_cfg: Dict[str, Any],
     ) -> None:
-        base_terms = list(hotwords_cfg.get("terms") or [])
-        base_people = list(hotwords_cfg.get("people") or [])
         replacements: Dict[str, str] = dict(hotwords_cfg.get("replacements") or {})
 
-        cal_people_raw = (ep.matched_event or {}).get("participants") or []
-        cal_people = cal_people_raw if len(cal_people_raw) <= 12 else []
         cal_title = (ep.matched_event or {}).get("title") or ""
         title_tokens = [w for w in re.split(r"[\s:：·\-—/()（）【】\[\]]+", cal_title) if len(w) >= 2]
 
-        merged_hotwords = list(dict.fromkeys(cal_people + title_tokens + base_terms + base_people))[:60]
+        cal_people, merged_hotwords = glossary.prompt_words(hotwords_cfg, ep.matched_event or {}, title_tokens)
 
         ctx_parts = ["请将录音准确转写为带标点的标准简体中文。"]
         if cal_title:
@@ -918,7 +949,7 @@ class LocalVoiceEngine:
             txt = re.sub(r"请将录音准确转写为带标点的标准简体中文。?(当前会议主题：[^。]+。)?(参会人员：[^。]+。)?", "", txt).strip()
             if _is_hotword_list_hallucination(txt, merged_hotwords):
                 txt = ""
-            for wrong, right in replacements.items():
+            for wrong, right in sorted(replacements.items(), key=lambda pair: -len(pair[0])):
                 if wrong in txt:
                     txt = txt.replace(wrong, right)
             t.text = txt

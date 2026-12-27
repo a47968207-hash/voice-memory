@@ -15,8 +15,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Install dependencies for offline tests
+        run: python -m pip install 'numpy>=2' 'sherpa-onnx>=2.0.0' 'cryptography>=46.0.0'
       - name: Check scripts and run tests
         run: |
           python -m compileall -q scripts
+          node --check macos/VoiceMemory/web/app.js
+          python scripts/watch_notepin.py --help
           git ls-files -z '*.sh' | xargs -0 -n1 bash -n
           python -m unittest discover -s tests -v

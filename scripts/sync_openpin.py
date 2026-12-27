@@ -34,11 +34,27 @@ VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().p
 STATE_PATH = VAULT_ROOT / "config" / "state.json"
 SETTINGS_PATH = VAULT_ROOT / "config" / "settings.json"
 INBOX_DIR = VAULT_ROOT / "inbox"
+DEFAULT_NOTEPIN_DRIVER_DIR = Path.home() / "Library/Application Support/Voice Memory/notepin"
 DEFAULT_OPENPIN_DATA_DIR = Path.home() / "Library/Application Support/Plaud V2"
 FFPROBE = "/opt/homebrew/bin/ffprobe" if Path("/opt/homebrew/bin/ffprobe").exists() else "ffprobe"
 
 OPENPIN_AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac", ".aac"}
 AUXILIARY_SUFFIXES = ("_uncropped", "_crop_tmp", "_partial")
+
+
+def _safe_read_state(path: Path) -> Dict[str, Any]:
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception as exc:
+        raise RuntimeError(f"账本文件 {path} JSON 损坏，已拒绝覆盖写入以保护历史水线: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"账本文件 {path} 顶层结构异常（非对象），已停止写入。")
+    return obj
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -82,6 +98,20 @@ def _clean_title(raw_title: Any) -> str:
     if not s:
         return ""
     return re.sub(r"[\\/:*?\"<>|\r\n]+", "_", s).strip("._ ")[:48]
+
+
+def _resolve_notepin_driver_dir(settings: Optional[Dict[str, Any]] = None) -> Path:
+    env_v = os.environ.get("VOICE_MEMORY_NOTEPIN_DIR", "").strip()
+    if env_v:
+        return Path(env_v).expanduser()
+    if settings is None and SETTINGS_PATH.exists():
+        try:
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            settings = {}
+    drv_cfg = (settings or {}).get("notepin_driver") or {}
+    cfg_dir = str(drv_cfg.get("app_support_dir") or "").strip()
+    return Path(cfg_dir).expanduser() if cfg_dir else DEFAULT_NOTEPIN_DRIVER_DIR
 
 
 def _resolve_openpin_data_dir(settings: Optional[Dict[str, Any]] = None) -> Path:
@@ -200,18 +230,69 @@ def _extract_transcript_sidecar_info(data_dir: Path, sid: str) -> Tuple[str, Lis
         return "", []
 
 
+def _read_builtin_driver_sidecars(rdir: Path, sid: str) -> Dict[str, Any]:
+    """读取内置 NotePin S 驱动落盘的 <sid>.metadata.json 与 <sid>.complete.json。"""
+    info: Dict[str, Any] = {"driver_verified": False}
+    comp_p = rdir / f"{sid}.complete.json"
+    if comp_p.exists():
+        try:
+            cobj = json.loads(comp_p.read_text(encoding="utf-8"))
+            if isinstance(cobj, dict) and cobj.get("verified") is True:
+                info["driver_verified"] = True
+                if isinstance(cobj.get("duration_sec"), (int, float)):
+                    info["verified_duration_sec"] = float(cobj["duration_sec"])
+        except Exception:
+            pass
+    meta_p = rdir / f"{sid}.metadata.json"
+    if meta_p.exists():
+        try:
+            mobj = json.loads(meta_p.read_text(encoding="utf-8"))
+            if isinstance(mobj, dict):
+                info["custom_title"] = _clean_title(mobj.get("custom_title") or mobj.get("title") or "")
+                if isinstance(mobj.get("tags"), list):
+                    info["tags"] = mobj["tags"]
+                if isinstance(mobj.get("pins_sec"), list):
+                    info["pins_sec"] = [
+                        round(float(x), 2)
+                        for x in mobj["pins_sec"]
+                        if isinstance(x, (int, float)) and float(x) >= 0.0
+                    ]
+                for k in ("device_serial_tail", "transfer_mode", "driver"):
+                    if mobj.get(k):
+                        info[k] = str(mobj[k])
+                if isinstance(mobj.get("verified_duration_sec"), (int, float)):
+                    info.setdefault("verified_duration_sec", float(mobj["verified_duration_sec"]))
+        except Exception:
+            pass
+    return info
+
+
 def discover_openpin_recordings(
     data_dir: Optional[Path] = None,
+    settings: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], List[Path]]:
-    base_dir = data_dir or _resolve_openpin_data_dir()
-    if not base_dir.exists():
+    explicit_env = any(os.environ.get(k, "").strip() for k in ("OPENPIN_DATA_DIR", "PLAUD_DATA_DIR"))
+    candidate_bases: List[Tuple[Path, str]] = []
+    if data_dir is not None or explicit_env:
+        candidate_bases.append((data_dir or _resolve_openpin_data_dir(settings), "legacy_or_explicit"))
+    else:
+        drv_dir = _resolve_notepin_driver_dir(settings)
+        leg_dir = _resolve_openpin_data_dir(settings)
+        opts = settings or {}
+        if opts.get("notepin_driver", {}).get("enabled", True):
+            candidate_bases.append((drv_dir, "builtin_notepin"))
+        if opts.get("openpin", {}).get("enabled", True) and (not candidate_bases or leg_dir != drv_dir):
+            candidate_bases.append((leg_dir, "legacy_openpin"))
+
+    existing_bases = [(b, kind) for b, kind in candidate_bases if b.exists()]
+    if not existing_bases:
         return "dir_not_found", [], []
 
-    cfg = _load_openpin_config(base_dir)
     rec_dirs: List[Path] = []
+    dir_meta: List[Tuple[Path, Path, str, Dict[str, Any]]] = []
     seen_dirs: set[Path] = set()
 
-    def _add_dir(cand: Optional[Path]) -> None:
+    def _add_dir(cand: Optional[Path], owner_base: Path, kind: str, cfg_obj: Dict[str, Any]) -> None:
         if not cand:
             return
         try:
@@ -221,25 +302,28 @@ def discover_openpin_recordings(
         if rp.exists() and rp.is_dir() and rp not in seen_dirs:
             seen_dirs.add(rp)
             rec_dirs.append(rp)
+            dir_meta.append((rp, owner_base, kind, cfg_obj))
 
-    custom_save = str(cfg.get("save_directory") or "").strip()
-    if custom_save:
-        _add_dir(Path(custom_save))
-    _add_dir(base_dir / "recordings")
-    _add_dir(base_dir / "cloud_recordings_decoded")
-    for hd in (cfg.get("historical_directories") or []):
-        if isinstance(hd, str) and hd.strip():
-            _add_dir(Path(hd.strip()))
+    for bdir, kind in existing_bases:
+        cfg = _load_openpin_config(bdir) if kind != "builtin_notepin" else {}
+        custom_save = str(cfg.get("save_directory") or "").strip()
+        if custom_save:
+            _add_dir(Path(custom_save), bdir, kind, cfg)
+        _add_dir(bdir / "recordings", bdir, kind, cfg)
+        if kind != "builtin_notepin":
+            _add_dir(bdir / "cloud_recordings_decoded", bdir, kind, cfg)
+            for hd in (cfg.get("historical_directories") or []):
+                if isinstance(hd, str) and hd.strip():
+                    _add_dir(Path(hd.strip()), bdir, kind, cfg)
 
     if not rec_dirs:
         return "no_recordings_dir", [], []
 
-    deleted_ids = {str(x) for x in (cfg.get("deleted_ids") or [])}
-    rec_names = cfg.get("recording_names") if isinstance(cfg.get("recording_names"), dict) else {}
-    rec_tags = cfg.get("recording_tags") if isinstance(cfg.get("recording_tags"), dict) else {}
-
     items_by_sid: Dict[str, Dict[str, Any]] = {}
-    for rdir in rec_dirs:
+    for rdir, owner_base, kind, cfg in dir_meta:
+        deleted_ids = {str(x) for x in (cfg.get("deleted_ids") or [])}
+        rec_names = cfg.get("recording_names") if isinstance(cfg.get("recording_names"), dict) else {}
+        rec_tags = cfg.get("recording_tags") if isinstance(cfg.get("recording_tags"), dict) else {}
         for marker in rdir.glob("*.deleted"):
             deleted_ids.add(marker.stem)
         for f_p in sorted(rdir.iterdir(), reverse=True):
@@ -255,9 +339,15 @@ def discover_openpin_recordings(
 
             start_ts, time_src = _extract_openpin_start(f_p)
             start_dt = dt.datetime.fromtimestamp(start_ts, tz=SH_TZ)
-            sidecar_title, pins_sec = _extract_transcript_sidecar_info(base_dir, sid)
-            title = _clean_title(rec_names.get(sid) or "") or sidecar_title
-            tags = rec_tags.get(sid) if isinstance(rec_tags.get(sid), list) else []
+            drv_info = _read_builtin_driver_sidecars(rdir, sid)
+            sidecar_title, pins_sec = _extract_transcript_sidecar_info(owner_base, sid)
+            title = (
+                drv_info.get("custom_title")
+                or _clean_title(rec_names.get(sid) or "")
+                or sidecar_title
+            )
+            tags = drv_info.get("tags") or (rec_tags.get(sid) if isinstance(rec_tags.get(sid), list) else [])
+            merged_pins = sorted(set((pins_sec or []) + (drv_info.get("pins_sec") or [])))
 
             items_by_sid[sid] = {
                 "sid": sid,
@@ -268,7 +358,12 @@ def discover_openpin_recordings(
                 "time_source": time_src,
                 "custom_title": title,
                 "tags": tags,
-                "pins_sec": pins_sec,
+                "pins_sec": merged_pins,
+                "driver": drv_info.get("driver") or ("builtin_notepin" if kind == "builtin_notepin" else "legacy_openpin"),
+                "driver_verified": bool(drv_info.get("driver_verified")),
+                "verified_duration_sec": drv_info.get("verified_duration_sec"),
+                "device_serial_tail": drv_info.get("device_serial_tail", ""),
+                "transfer_mode": drv_info.get("transfer_mode", ""),
             }
 
     ordered = sorted(items_by_sid.values(), key=lambda x: x["start_ts"], reverse=True)
@@ -279,17 +374,14 @@ def _merge_openpin_state(
     newly_synced: Dict[str, Any],
     watermark_ts: Optional[float] = None,
 ) -> None:
-    latest: Dict[str, Any] = {}
-    if STATE_PATH.exists():
-        try:
-            latest = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            latest = {}
+    latest = _safe_read_state(STATE_PATH)
     if watermark_ts is not None and "openpin_watermark_ts" not in latest:
         latest["openpin_watermark_ts"] = round(float(watermark_ts), 3)
     if newly_synced:
         cur_map = latest.setdefault("openpin_synced", {})
         cur_map.update(newly_synced)
+    if STATE_PATH.exists() and STATE_PATH.stat().st_size > 0:
+        shutil.copy2(STATE_PATH, STATE_PATH.with_suffix(".json.bak"))
     _atomic_write_json(STATE_PATH, latest)
 
 
@@ -298,6 +390,7 @@ def sync_new_openpin_recordings(
     since_date: Optional[str] = None,
     pull_latest_any: bool = False,
     settings: Optional[Dict[str, Any]] = None,
+    verified_only: bool = False,
 ) -> Dict[str, Any]:
     if settings is None and SETTINGS_PATH.exists():
         try:
@@ -306,24 +399,21 @@ def sync_new_openpin_recordings(
             settings = {}
 
     op_cfg = (settings or {}).get("openpin") or {}
-    if not op_cfg.get("enabled", True):
+    drv_cfg = (settings or {}).get("notepin_driver") or {}
+    if not op_cfg.get("enabled", True) and not drv_cfg.get("enabled", True):
         return {"status": "disabled", "imported": []}
 
     min_dur = float(op_cfg.get("min_duration_sec", 1.2))
     min_age = float(op_cfg.get("min_stable_age_sec", 5.0))
     lookback_hours = float(op_cfg.get("initial_lookback_hours", 24.0))
     base_dir = _resolve_openpin_data_dir(settings)
+    drv_dir = _resolve_notepin_driver_dir(settings)
 
-    st_code, items, rec_dirs = discover_openpin_recordings(data_dir=base_dir)
+    st_code, items, rec_dirs = discover_openpin_recordings(settings=settings)
     if st_code != "ok":
-        return {"status": st_code, "data_dir": str(base_dir), "imported": []}
+        return {"status": st_code, "data_dir": str(drv_dir), "legacy_data_dir": str(base_dir), "imported": []}
 
-    state: Dict[str, Any] = {}
-    if STATE_PATH.exists():
-        try:
-            state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            state = {}
+    state = _safe_read_state(STATE_PATH)
 
     synced_map: Dict[str, Any] = dict(state.get("openpin_synced") or {})
     now_ts = time.time()
@@ -343,12 +433,19 @@ def sync_new_openpin_recordings(
         cutoff_ts = float(state.get("openpin_watermark_ts") or now_ts)
 
     wifi_lock = base_dir / "wifi_sync.lock"
-    wifi_sync_active = wifi_lock.exists() and (now_ts - wifi_lock.stat().st_mtime) < 120.0
+    drv_wifi_lock = drv_dir / "wifi_sync.lock"
+    wifi_sync_active = (
+        (wifi_lock.exists() and (now_ts - wifi_lock.stat().st_mtime) < 120.0)
+        or (drv_wifi_lock.exists() and (now_ts - drv_wifi_lock.stat().st_mtime) < 120.0)
+    )
     effective_min_age = max(min_age, 12.0) if wifi_sync_active else min_age
 
     candidates: List[Dict[str, Any]] = []
     skipped_inflight = 0
+    skipped_short = {}
     for it in items:
+        if verified_only and not it.get("driver_verified"):
+            continue
         sid = it["sid"]
         if sid in synced_map or it["filename"] in synced_map:
             continue
@@ -358,18 +455,22 @@ def sync_new_openpin_recordings(
         if not f_p.exists():
             continue
         f_stat = f_p.stat()
-        if f_stat.st_size < 1024 or (now_ts - f_stat.st_mtime) < effective_min_age:
+        is_verified = bool(it.get("driver_verified"))
+        req_age = 0.0 if is_verified else effective_min_age
+        if f_stat.st_size < 1024 or (now_ts - f_stat.st_mtime) < req_age:
             skipped_inflight += 1
             continue
-        actual_dur = _probe_audio_duration(f_p)
+        actual_dur = it.get("verified_duration_sec") if is_verified else None
+        if not isinstance(actual_dur, (int, float)):
+            actual_dur = _probe_audio_duration(f_p)
         if actual_dur is None or actual_dur < min_dur:
-            if actual_dur is not None and actual_dur < min_dur and (now_ts - f_stat.st_mtime) > 60:
-                synced_map[sid] = {"skipped": "too_short", "filename": f_p.name}
+            if actual_dur is not None and actual_dur < min_dur and (is_verified or (now_ts - f_stat.st_mtime) > 60):
+                skipped_short[sid] = {"skipped": "too_short", "filename": f_p.name}
             else:
                 skipped_inflight += 1
             continue
 
-        it["actual_duration_sec"] = round(actual_dur, 3)
+        it["actual_duration_sec"] = round(float(actual_dur), 3)
         candidates.append(it)
         if pull_latest_any:
             break
@@ -396,6 +497,9 @@ def sync_new_openpin_recordings(
 
         meta_obj: Dict[str, Any] = {
             "source": "openpin_notepin_s",
+            "driver": it.get("driver") or "legacy_openpin",
+            "transfer_mode": it.get("transfer_mode") or "",
+            "device_serial_tail": it.get("device_serial_tail") or "",
             "openpin_session_id": sid,
             "original_filename": src_p.name,
             "start_time": it["start_iso"],
@@ -430,8 +534,8 @@ def sync_new_openpin_recordings(
             }
         )
 
-    if newly_synced:
-        _merge_openpin_state(newly_synced)
+    if newly_synced or skipped_short:
+        _merge_openpin_state({**newly_synced, **skipped_short})
 
     return {
         "status": "ok",

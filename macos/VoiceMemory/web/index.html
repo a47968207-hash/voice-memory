@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';">
+  <title>Voice Memory</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="logo" data-icon="wave"></span>Voice Memory</div>
+    <nav id="mainNav">
+      <button data-tab="overview" class="nav-item active"><i data-icon="library"></i>全部会话</button>
+      <button data-tab="knowledge" class="nav-item"><i data-icon="book"></i>隐性知识</button>
+      <div class="group-title">录音分类</div>
+      <button class="nav-item" data-cat="工作讨论"><i class="dot work"></i>工作讨论</button>
+      <button class="nav-item" data-cat="闲谈与想法"><i class="dot idea"></i>闲谈与想法</button>
+      <button class="nav-item" data-cat="生活相关"><i class="dot life"></i>生活相关</button>
+      <div class="group-title">管理</div>
+      <button data-tab="speakers" class="nav-item"><i data-icon="mic"></i>声纹管理</button>
+      <button data-tab="hotwords" class="nav-item"><i data-icon="text"></i>姓名与术语</button>
+      <button data-tab="system" class="nav-item"><i data-icon="settings"></i>更多</button>
+    </nav>
+    <div class="device">
+      <button class="device-top" id="deviceOptions"><i data-icon="pin"></i>NotePin S<span id="battery"></span></button>
+      <div class="device-meta"><i id="devDot"></i><span id="devMetaText">正在检查连接</span></div>
+      <label class="switch">录完即转写<input type="checkbox" class="toggle" id="autoSync"></label>
+      <div class="flex"><button class="btn" id="btnSidebarConnect">连接</button><button id="btnSidebarSync" class="btn">同步</button></div>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <h1 id="pageHeading">全部会话</h1>
+      <div class="flex">
+        <span id="activity"></span>
+        <button class="btn plain" title="刷新" aria-label="刷新" id="btnRefreshAll" data-icon="refresh"></button>
+        <button class="btn primary" id="btnRunBatch"><i data-icon="wave"></i>转写新录音</button>
+      </div>
+    </header>
+    <div class="hidden" id="jobBanner"><span id="jobMessage"></span><div id="jobBarFill"></div></div>
+    <section class="tab-panel active split" id="panel-overview">
+      <div class="master">
+        <div class="tools">
+          <button class="search" id="openSearch" aria-haspopup="dialog"><i data-icon="search"></i><span id="searchLabel">搜索主题、姓名或原话</span><kbd>⌘ F</kbd></button>
+          <input type="hidden" id="overviewSearch"><input type="hidden" id="period" value="all">
+          <input type="hidden" id="fromDate"><input type="hidden" id="toDate">
+          <div class="flex filterBar">
+            <button class="control" id="dateButton" aria-haspopup="dialog" aria-expanded="false"><i data-icon="calendar"></i><span id="periodLabel">全部时间</span></button>
+            <button class="btn plain" id="moreFilter" aria-expanded="false"><i data-icon="filter"></i>筛选</button>
+            <button id="resetFilter" class="btn text hidden">重置</button>
+          </div>
+          <div class="flex hidden" id="filterOptions">
+            <select aria-label="录音来源" id="source"><option value="">全部来源</option><option value="apple_voice_memos">语音备忘录</option><option value="openpin_notepin_s">NotePin S</option><option value="external_inbox">本地导入</option></select>
+            <select aria-label="处理状态" id="status"><option value="">全部状态</option><option value="pending">待转写</option><option value="done">已转写</option><option value="todo">待总结</option><option value="linked">有关联知识</option><option value="unlinked">未关联知识</option><option value="kept">已留存</option></select>
+          </div>
+        </div>
+        <div class="scroll" id="recordingList"></div>
+      </div>
+      <article id="readerMain" class="detail"><div class="empty-state">正在读取本机会话…</div></article>
+    </section>
+    <section id="panel-knowledge" class="tab-panel split">
+      <div class="master">
+        <div class="tools">
+          <label class="search"><i data-icon="search"></i><input type="search" id="queryDocs" placeholder="搜索知识、纪要或心得"></label>
+          <select id="docKind" aria-label="知识分类"><option value="">全部资料</option><option>隐性知识</option><option>会议纪要</option><option>专题</option><option>个人心得</option></select>
+        </div>
+        <div id="docList" class="scroll"></div>
+      </div>
+      <article class="detail scroll" id="docDetail"></article>
+    </section>
+    <section id="panel-speakers" class="tab-panel pad">
+      <div class="grid">
+        <div>
+          <div class="card">
+            <h2>我的声纹 <small id="selfSpeakerName"></small></h2>
+            <p>用自然语速说 10 秒，录好后可以试听。</p>
+            <div class="flex wrap">
+              <button class="btn primary" id="btnMicStart"><i data-icon="mic"></i>开始录制</button>
+              <button class="btn hidden" id="btnMicStop">结束录制</button>
+              <button class="btn" id="btnMicPreview" disabled>试听</button>
+              <button class="btn" id="btnMicCommit" disabled>保存声纹</button>
+            </div>
+            <div class="hidden" id="micMeterWrap"><div id="micMeterFill"></div><span id="micTimerText"></span></div>
+          </div>
+          <div class="card">
+            <h2>已登记的声纹</h2>
+            <div id="enrolledSpeakersWrap"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>待确认的声音</h2>
+          <p>先试听，再选择本人或已登记的人。听不准可以稍后处理。</p>
+          <div id="anonymousClustersList"></div>
+        </div>
+      </div>
+    </section>
+    <section id="panel-hotwords" class="tab-panel pad">
+      <div class="flex wrap" id="glossaryBar"></div>
+      <div class="grid">
+        <div class="card">
+          <div class="flex between"><h2>姓名热词</h2><button class="btn text" id="manageVoices">管理声纹</button></div>
+          <p>自动使用已登记声纹的姓名，选择右侧分组即可调整。</p>
+          <div id="people"></div>
+        </div>
+        <div class="card">
+          <h2>专业术语</h2>
+          <form class="flex" id="addTerm"><input required maxlength="500" id="termText" placeholder="输入术语，多个用逗号分隔"><select aria-label="添加到分组" id="termGroup"></select><button class="btn primary">添加</button></form>
+          <div id="terms"></div>
+        </div>
+      </div>
+      <details class="card">
+        <summary>更多 · 转写纠错</summary>
+        <form class="flex" id="replForm"><input placeholder="常见错词" required id="wrong"><span>→</span><input required placeholder="正确写法" id="right"><button class="btn">添加规则</button></form>
+        <div id="rules" class="chips"></div>
+        <div class="flex"><input id="sample" placeholder="输入一段文字测试纠错"><button class="btn" id="previewBtn">预览</button></div>
+        <p id="preview"></p>
+      </details>
+    </section>
+    <section id="panel-system" class="tab-panel pad">
+      <div class="grid">
+        <div>
+          <div class="card">
+            <h2>自动处理</h2>
+            <div id="flow"><span>同步</span><b>›</b><span>转写</span><b>›</b><span>整理</span><b>›</b><span>知识库</span></div>
+            <label class="switch">胶囊录完即同步并转写<input type="checkbox" id="autoSyncMore" class="toggle"></label>
+            <label class="switch">定时汇总转写所有来源<input type="checkbox" id="scheduleOn" class="toggle"></label>
+            <button id="scheduleTimeButton" class="btn"><i data-icon="calendar"></i><span id="scheduleTimes"></span><span class="right">编辑时间</span></button>
+            <p>到时统一检查胶囊和 Apple 本地录音。设备离线时先处理本地文件，重连后补取。</p>
+            <label class="switch">登录 Mac 时在后台启动<input type="checkbox" id="login" class="toggle"></label>
+            <p>开启自动同步后，关闭窗口仍可接收录音。退出应用会暂停接收，重新打开后补取。自动同步保留设备原件。</p>
+          </div>
+          <div class="card">
+            <h2>NotePin S</h2>
+            <div class="kv" id="systemDeviceDetail"></div>
+            <div class="flex wrap">
+              <button class="btn" id="btnSysConnect">连接</button>
+              <button class="btn" id="btnSysBleSync">蓝牙同步</button>
+              <button class="btn" id="btnSysDisconnect">断开并暂停自动同步</button>
+            </div>
+            <details>
+              <summary>更多设备选项</summary>
+              <div class="flex wrap">
+                <button class="btn" id="btnSysWifiSync">通过热点传输</button>
+                <button class="btn" id="btnToggleFindMy">切换 Apple 查找</button>
+                <button class="btn" id="btnMigrateOpenPin">从 Open Pin 迁移配对</button>
+                <button class="btn" id="btnImportPairing">导入配对</button>
+                <button class="btn" id="btnExportPairing">导出配对</button>
+              </div>
+            </details>
+          </div>
+          <div class="card">
+            <h2>本机存储</h2>
+            <div id="systemStorageAndSchedule" class="kv"></div>
+
+          </div>
+        </div>
+        <div>
+          <div class="card">
+            <div class="flex between"><h2>Antigravity</h2><small id="organizerState"></small></div>
+            <label class="switch">自动生成主题、分类和摘要<input type="checkbox" class="toggle" id="organizeOn"></label>
+            <label class="switch">同时整理 Apple 语音备忘录<input type="checkbox" class="toggle" id="appleOn"></label>
+            <label class="switch">将可复用的经验写入隐性知识<input type="checkbox" class="toggle" id="knowledgeOn"></label>
+            <label class="switch">整理模型<select id="aiModel"><option value="gemini-4-neon-low">Gemini Neon · 快速</option><option value="gemini-4-neon-medium">Gemini Neon · 标准</option><option value="">Antigravity 默认模型</option></select></label>
+            <p>自动整理会将新会话文字交给 Antigravity，使用当前账号的模型额度。原音和声纹留在本机。隐性知识单独写入个人知识库。</p>
+          </div>
+          <div class="card">
+            <h2>保存与同步</h2>
+            <label class="switch">原音保留时间<select id="cfgKeepDays"><option value="forever">永久保留</option><option value="90">90 天</option><option value="30">30 天</option></select></label>
+            <label class="switch">自动同步文字到 Obsidian<input type="checkbox" class="toggle" id="cfgObsidianEnabled"></label>
+            <p>同步每日笔记、会议草稿与相应逐字稿。原音和声纹保留在本机。个人知识库可以单独读取本机逐字稿。</p>
+            <button class="btn" id="btnObsidianSync">立即同步文字</button>
+            <details>
+              <summary>更多设置</summary>
+              <label class="switch">只使用本机日程缓存<input type="checkbox" class="toggle" id="cfgOfflineCacheOnly"></label>
+              <label class="switch">手动蓝牙同步后删除设备内已校验的录音<input type="checkbox" class="toggle" id="cfgAutoDeletePin"></label>
+              <label class="switch">人声检测阈值<input type="number" step=".01" min=".1" max=".8" id="cfgVadThreshold"></label>
+              <label class="switch">声纹相似度阈值<input type="number" step=".01" min=".5" max=".9" id="cfgSpkCosine"></label>
+              <label class="switch">声纹相似度最小差值<input type="number" step=".01" min=".01" max=".2" id="cfgSpkMargin"></label>
+              <label class="switch">本人声纹相似度参考值<input type="number" step=".01" min=".45" max=".85" id="cfgSelfSoft"></label>
+              <label class="switch">划分会话的静音时长（秒）<input type="number" step="30" min="60" max="1800" id="cfgBreakSec"></label>
+            </details>
+            <button class="btn primary" id="btnSaveSystemSettings">保存设置</button>
+          </div>
+          <div class="card">
+            <h2>本地模型</h2>
+            <div id="systemModelsList" class="kv"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <footer class="hidden" id="audioPlayerBar">
+      <strong id="abEpisodeTitle"></strong>
+      <button class="btn" id="btnAudioBack5">后退 5 秒</button><button class="btn primary" id="btnAudioToggle">暂停</button><button class="btn" id="btnAudioFwd10">前进 10 秒</button>
+      <span id="abTimeText"></span><button class="btn plain" id="btnAudioStop">停止</button>
+    </footer>
+  </main>
+  <dialog id="modal"><form id="modalForm"></form></dialog>
+  <div aria-live="polite" id="toastContainer"></div>
+  <script src="app.js"></script>
+  <dialog id="calendarPicker" aria-label="选择录音日期"></dialog>
+  <dialog id="searchWindow" aria-label="搜索会话">
+    <div class="bigSearch flex"><i data-icon="search"></i><input id="searchPhrase" type="search" placeholder="搜索主题、姓名、摘要、心得或逐字稿" aria-label="关键词"><button class="btn text" id="closeSearch">关闭</button></div>
+    <div class="flex between searchScope"><small id="searchHint"></small><button class="btn text" id="searchAll">清除筛选</button></div>
+    <div class="scroll" id="hits"></div>
+    <div class="searchFoot">↑ ↓ 切换会话　　回车打开　　Esc 关闭</div>
+  </dialog>
+</body>
+</html>

@@ -55,3 +55,26 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(self.imported(), [])
         os.utime(path, (time.time() - 30,) * 2)
         self.assertEqual(self.imported(), ["newer"])
+
+    def test_read_check_does_not_import_older_files(self):
+        import json
+        request = self.root / "apple_read_check.request"
+        request.touch()
+        self.assertEqual(self.imported(), ["older", "newer"])
+        report = json.loads((self.root / "apple_read_check.json").read_text())
+        self.assertEqual(report["readable"], 3)
+        self.assertEqual(report["before_start"], 1)
+        self.assertEqual(report["before_start_seconds"], 15)
+        self.assertFalse(request.exists())
+        self.assertEqual(self.imported(), [])
+
+    def test_same_audio_after_apple_database_update(self):
+        self.assertEqual(self.imported(), ["older", "newer"])
+        self.files[0]["uid"] = "updated-apple-uuid"
+        self.assertEqual(self.imported(), [])
+
+    def test_do_not_import_external_symlink(self):
+        f = self.files[0]["path"]
+        f.unlink()
+        f.symlink_to(self.files[1]["path"])
+        self.assertEqual(self.imported(), ["older"])

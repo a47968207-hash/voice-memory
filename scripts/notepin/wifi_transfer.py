@@ -1,0 +1,499 @@
+"""Safe manual-only Wi-Fi Fast Transfer helper for large multi-hour NotePin S recordings.
+
+Safety improvements over upstream OpenPin `wifi_sync_worker.py`:
+1. Manual-Only: Never triggered by `launchd` or background polls; BLE is the default transfer channel.
+2. Zero Destructive Network Wipes: NEVER calls `networksetup -removeallpreferredwirelessnetworks`
+   and NEVER force-cycles the Mac's Wi-Fi adapter without restoring the verified original SSID.
+3. Scoped Temporary WebSocket Listener: Listens only during an active manual transfer session and
+   admits strictly the single NotePin S peer on the device hotspot `/24` subnet.
+4. Full-Stream FFmpeg Verification: Uses `finalize_verified_recording` so every file passes `ffmpeg`
+   full-stream decode before `<sid>.ogg` + `<sid>.complete.json` are committed.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+from .ble_proto import (
+    BLE_NOTIFY_UUID as N,
+    BLE_WRITE_UUID as W,
+    HANDSHAKE_REJECTED,
+    HANDSHAKE_REPLY_TIMEOUT_S,
+    SN_SIG_REPLY_WAIT_S,
+    SN_SIG_SEND_REPEATS,
+    WIFI_CLOSE_REQUEST,
+    WIFI_OPEN_REQUEST,
+    bind_handshake,
+)
+from .credentials import (
+    get_keys_dir,
+    get_notepin_dir,
+    list_paired_serials,
+    load_device_credentials,
+    load_device_state,
+    serial_tail,
+)
+from .crypto import get_known_private_key_paths, get_public_key_full_pem, open_session_blob
+from .driver import (
+    _existing_local_ogg_paths,
+    _find_target_device_async,
+    _keep_mac_awake,
+    disconnect_notepin,
+    finalize_verified_recording,
+)
+
+WS_PORT_CANDIDATES = (8081, 8082, 8083)
+
+
+def _detect_wifi_interface() -> str:
+    try:
+        from CoreWLAN import CWWiFiClient
+
+        iface = CWWiFiClient.sharedWiFiClient().interface()
+        if iface and iface.interfaceName():
+            return str(iface.interfaceName())
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True, timeout=5)
+        port = None
+        for line in (r.stdout or "").splitlines():
+            s = line.strip()
+            if s.startswith("Hardware Port:"):
+                port = s.split(":", 1)[1].strip().lower()
+            elif s.startswith("Device:") and port in ("wi-fi", "wifi", "airport"):
+                dev = s.split(":", 1)[1].strip()
+                if dev:
+                    return dev
+    except Exception:
+        pass
+    return "en0"
+
+
+def _get_wifi_ip(iface: str) -> str:
+    try:
+        r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _get_current_ssid(iface: str) -> str:
+    try:
+        from CoreWLAN import CWWiFiClient
+
+        cw = CWWiFiClient.sharedWiFiClient().interface()
+        if cw and cw.ssid():
+            return str(cw.ssid())
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["networksetup", "-getairportnetwork", iface], capture_output=True, text=True, timeout=4)
+        out = (r.stdout or "").strip()
+        if ":" in out and "not associated" not in out.lower():
+            return out.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _build_wifi_packet(cmd_id: int, json_data: Dict[str, Any], protocol_version: int = 2) -> bytes:
+    jb = json.dumps(json_data, separators=(",", ":")).encode("ascii")
+    total_len = 8 + len(jb)
+    hdr = bytearray(8)
+    hdr[0] = total_len & 0xFF
+    hdr[1] = (total_len >> 8) & 0xFF
+    hdr[2] = (total_len >> 16) & 0xFF
+    hdr[3] = protocol_version
+    struct.pack_into("<H", hdr, 4, cmd_id)
+    struct.pack_into("<H", hdr, 6, len(jb))
+    return bytes(hdr) + jb
+
+
+def _parse_wifi_packet(data: bytes):
+    if len(data) < 8:
+        return None, {}
+    cid = struct.unpack_from("<H", data, 4)[0]
+    jlen = struct.unpack_from("<H", data, 6)[0]
+    try:
+        jdata = json.loads(data[8 : 8 + jlen])
+    except Exception:
+        jdata = {}
+    return cid, (jdata if isinstance(jdata, dict) else {})
+
+
+async def _join_hotspot(iface: str, ssid: str, password: str, orig_ip: str, timeout: float = 40.0) -> str:
+    await asyncio.to_thread(
+        subprocess.run,
+        ["networksetup", "-setairportnetwork", iface, ssid, password],
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ip = await asyncio.to_thread(_get_wifi_ip, iface)
+        if ip and ip != orig_ip and not ip.startswith("169.254."):
+            return ip
+        await asyncio.sleep(1.0)
+    return ""
+
+
+def _restore_original_wifi(iface: str, hotspot_ssid: str, original_ssid: str, restore_record: Path) -> Dict[str, Any]:
+    # Remove only the temporary Plaud hotspot from preferred networks so macOS never auto-joins it later.
+    try:
+        subprocess.run(
+            ["networksetup", "-removepreferredwirelessnetwork", iface, hotspot_ssid],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except Exception:
+        pass
+    restored = False
+    if original_ssid and original_ssid != hotspot_ssid:
+        try:
+            r = subprocess.run(
+                ["networksetup", "-setairportnetwork", iface, original_ssid],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            restored = r.returncode == 0
+        except Exception:
+            restored = False
+    if restored or not original_ssid:
+        restore_record.unlink(missing_ok=True)
+    return {"original_ssid": original_ssid, "restored": restored}
+
+
+async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, int], None]] = None) -> Dict[str, Any]:
+    import websockets.asyncio.server
+    from bleak import BleakClient
+
+    def _emit(msg: str, pct: int) -> None:
+        if on_progress:
+            on_progress(msg, pct)
+
+    notepin_dir = get_notepin_dir()
+    wifi_lock_path = notepin_dir / "wifi_sync.lock"
+    restore_record = notepin_dir / "wifi_restore.json"
+
+    lock_fh = wifi_lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fh.close()
+        return {"ok": False, "busy": True, "error": "已有另一项 Wi-Fi 快传任务正在执行"}
+
+    try:
+        # Release any existing BLE link first so we establish one fresh BLE+Wi-Fi crypto session
+        try:
+            disconnect_notepin()
+        except Exception:
+            pass
+
+        paired_sns = list_paired_serials()
+        if not paired_sns:
+            return {"ok": False, "error": "尚未配对 NotePin S，请先迁移或导入配对凭据"}
+
+        _emit("正在通过蓝牙唤醒 NotePin S 准备热点快传…", 5)
+        scan_res = await _find_target_device_async()
+        if not scan_res.get("found"):
+            return {"ok": False, "error": "未扫描到附近的 NotePin S，请靠近 Mac 后重试"}
+
+        sn = scan_res.get("serial_number") or paired_sns[0]
+        cred = load_device_credentials(sn)
+        if not cred:
+            return {"ok": False, "error": f"未找到设备尾号 {serial_tail(sn)} 的配对凭据"}
+
+        cl = BleakClient(scan_res["address"], timeout=25.0)
+        await cl.connect()
+        await asyncio.sleep(0.6)
+
+        # BLE RSA + ChaCha20 handshake
+        ack = asyncio.Event()
+        rsa_chunks: Dict[int, bytes] = {}
+        done = asyncio.Event()
+
+        def pre_h(_s, d):
+            raw = bytes(d)
+            cid = struct.unpack_from("<H", raw, 0)[0] if len(raw) >= 2 else 0
+            if cid == 65041:
+                ack.set()
+            elif cid == 65042 and len(raw) >= 4:
+                idx = raw[3]
+                if idx not in rsa_chunks:
+                    rsa_chunks[idx] = raw[4:]
+                if len(rsa_chunks) >= raw[2]:
+                    done.set()
+
+        await cl.start_notify(N, pre_h)
+        sig = base64.b64decode(cred["sn_signature"])
+        tc = (len(sig) + 99) // 100
+        for _ in range(SN_SIG_SEND_REPEATS):
+            for i in range(tc):
+                await cl.write_gatt_char(
+                    W, struct.pack("<H", 65040) + bytes([tc, i]) + sig[i * 100 : (i + 1) * 100], response=False
+                )
+                await asyncio.sleep(0.02)
+        for _ in range(int(SN_SIG_REPLY_WAIT_S * 10)):
+            await asyncio.sleep(0.1)
+            if ack.is_set() or done.is_set():
+                break
+        if ack.is_set() and not done.is_set():
+            pem = get_public_key_full_pem().encode("utf-8")
+            pc = (len(pem) + 99) // 100
+            for i in range(pc):
+                await cl.write_gatt_char(
+                    W, struct.pack("<H", 65042) + bytes([pc, i]) + pem[i * 100 : (i + 1) * 100], response=True
+                )
+                await asyncio.sleep(0.02)
+            await asyncio.wait_for(done.wait(), timeout=15.0)
+        opened = open_session_blob(b"".join(rsa_chunks[i] for i in sorted(rsa_chunks)))
+        if not opened:
+            await cl.disconnect()
+            return {"ok": False, "error": "蓝牙会话密钥协商失败"}
+        key, nonce, aad, key_path = opened
+        await cl.stop_notify(N)
+
+        cipher = ChaCha20Poly1305(key)
+        seq = [0]
+        cmd_evt = asyncio.Event()
+        cmd_resp = [None]
+        exp_cid = [None]
+
+        def enc_h(_s, d):
+            try:
+                dd = cipher.decrypt(nonce, bytes(d), aad)[4:]
+            except Exception:
+                return
+            if dd and dd[0] == 1 and len(dd) >= 3:
+                cid = struct.unpack_from("<H", dd, 1)[0]
+                if exp_cid[0] is None or cid == exp_cid[0] or (exp_cid[0] == 10 and cid in (10, 13)):
+                    cmd_resp[0] = dd
+                    cmd_evt.set()
+
+        await cl.start_notify(N, enc_h)
+
+        async def ble_send(pt: bytes, timeout: float = 3.0):
+            seq[0] += 1
+            exp_cid[0] = struct.unpack_from("<H", pt, 1)[0] if len(pt) >= 3 else None
+            cmd_evt.clear()
+            cmd_resp[0] = None
+            ct = cipher.encrypt(nonce, struct.pack("<I", seq[0]) + pt, aad)
+            await cl.write_gatt_char(W, ct, response=False)
+            try:
+                await asyncio.wait_for(cmd_evt.wait(), timeout=timeout)
+            except TimeoutError:
+                pass
+            return cmd_resp[0]
+
+        token32 = cred["bind_token"][:32].encode("ascii").ljust(32, b"\x00")
+        verdict, _ = await bind_handshake(lambda pt: ble_send(pt, HANDSHAKE_REPLY_TIMEOUT_S), token32)
+        if verdict == HANDSHAKE_REJECTED:
+            await cl.disconnect()
+            return {"ok": False, "error": "设备拒绝了蓝牙绑定令牌"}
+
+        key_paths = [p for p in dict.fromkeys([key_path, *get_known_private_key_paths(get_keys_dir())]) if Path(p).exists()]
+        app_rsa_keys = [load_pem_private_key(Path(p).read_bytes(), password=None) for p in key_paths]
+
+        iface = _detect_wifi_interface()
+        orig_ip = _get_wifi_ip(iface)
+        orig_ssid = _get_current_ssid(iface)
+        hotspot_ssid = f"Plaud{sn[-4:]}"
+        hotspot_pass = sn[-8:]
+        sn_tail = serial_tail(sn)
+        deleted_ids = {str(x) for x in (load_device_state().get("deleted_ids") or [])}
+
+        all_done = asyncio.Event()
+        ws_results: List[Dict[str, Any]] = []
+        active_ws = [None]
+        hotspot_ip_ref = [""]
+
+        async def ws_handler(websocket):
+            local_ip = (getattr(websocket, "local_address", None) or ("",))[0]
+            remote_ip = (getattr(websocket, "remote_address", None) or ("",))[0]
+            cur_wifi_ip = hotspot_ip_ref[0] or _get_wifi_ip(iface)
+            if (
+                active_ws[0] is not None
+                or not cur_wifi_ip
+                or cur_wifi_ip == orig_ip
+                or local_ip != cur_wifi_ip
+                or remote_ip.rsplit(".", 1)[0] != cur_wifi_ip.rsplit(".", 1)[0]
+            ):
+                await websocket.close(1008, "hotspot peer only")
+                return
+            active_ws[0] = websocket
+            ws_seq = 0
+
+            def ws_enc(payload: bytes) -> bytes:
+                nonlocal ws_seq
+                ws_seq += 1
+                return cipher.encrypt(nonce, struct.pack("<I", ws_seq) + payload, aad)
+
+            queue: List[Dict[str, Any]] = []
+            buf = bytearray()
+            cur = {"sid": 0, "size": 0, "idx": 0, "total": 0}
+
+            async def next_dl():
+                buf.clear()
+                while queue:
+                    cand = queue.pop(0)
+                    sid_c = int(cand["session_id"])
+                    if str(sid_c) in deleted_ids:
+                        continue
+                    ex = _existing_local_ogg_paths(sid_c)
+                    if ex is not None:
+                        ws_results.append({"session_id": sid_c, "status": "exists", "ogg_path": str(ex)})
+                        continue
+                    cur["sid"] = sid_c
+                    cur["size"] = int(cand["size"])
+                    cur["idx"] += 1
+                    _emit(f"正在通过 Wi-Fi 快传第 {cur['idx']}/{max(1, cur['total'])} 条录音…", 45)
+                    req = _build_wifi_packet(12, {"session": sid_c, "scene": 0, "start": 0, "end": cur["size"]})
+                    await websocket.send(ws_enc(req))
+                    return
+                all_done.set()
+
+            try:
+                async for msg in websocket:
+                    if not isinstance(msg, bytes):
+                        continue
+                    try:
+                        dec = cipher.decrypt(nonce, msg, aad)[4:]
+                    except Exception:
+                        continue
+                    cid, info = _parse_wifi_packet(dec)
+                    if cid == 2:
+                        await websocket.send(
+                            ws_enc(_build_wifi_packet(1, {"token": cred["bind_token"], "stamp": int(time.time())}))
+                        )
+                    elif cid == 1:
+                        await asyncio.sleep(0.2)
+                        await websocket.send(
+                            ws_enc(_build_wifi_packet(11, {"uid": int(time.time()), "start": 0, "single": 0}))
+                        )
+                    elif cid == 11:
+                        if info.get("status", -1) == 0 and info.get("count", 0) > 0:
+                            jlen = struct.unpack_from("<H", dec, 6)[0]
+                            bdata = dec[8 + jlen :]
+                            for off_i in range(0, len(bdata) - 9, 10):
+                                sid_e = struct.unpack_from("<I", bdata, off_i)[0]
+                                fsz_e = struct.unpack_from("<I", bdata, off_i + 4)[0]
+                                queue.append({"session_id": sid_e, "size": fsz_e})
+                            cur["total"] = sum(
+                                1
+                                for q in queue
+                                if str(q["session_id"]) not in deleted_ids
+                                and _existing_local_ogg_paths(int(q["session_id"])) is None
+                            )
+                        await next_dl()
+                    elif cid == 13:
+                        jlen = struct.unpack_from("<H", dec, 6)[0]
+                        buf.extend(dec[8 + jlen :])
+                        if info.get("last", 0):
+                            raw_b = bytes(buf)
+                            exact = len(raw_b) == cur["size"]
+                            entry = finalize_verified_recording(
+                                sid=cur["sid"],
+                                raw_encrypted=raw_b,
+                                app_rsa_keys=app_rsa_keys,
+                                transfer_mode="wifi_manual",
+                                serial_tail_str=sn_tail,
+                                keep_encrypted=not exact,
+                            )
+                            ws_results.append(entry)
+                            await next_dl()
+                    elif cid == 3:
+                        await websocket.send(ws_enc(_build_wifi_packet(16, {})))
+            finally:
+                active_ws[0] = None
+
+        ws_server = None
+        for port in WS_PORT_CANDIDATES:
+            try:
+                ws_server = await websockets.asyncio.server.serve(ws_handler, "0.0.0.0", port)
+                break
+            except OSError:
+                continue
+        if ws_server is None:
+            await cl.disconnect()
+            return {"ok": False, "error": "本地临时快传端口 (8081-8083) 均被占用"}
+
+        restore_Info = {}
+        try:
+            restore_record.write_text(
+                json.dumps(
+                    {
+                        "interface": iface,
+                        "original_ssid": orig_ssid,
+                        "original_ip": orig_ip,
+                        "hotspot_ssid": hotspot_ssid,
+                        "started_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _emit("正在开启 NotePin S 临时热点…", 15)
+            await ble_send(WIFI_OPEN_REQUEST, timeout=4.0)
+            try:
+                await cl.stop_notify(N)
+            except Exception:
+                pass
+            _emit(f"正在连接胶囊热点 {hotspot_ssid}…", 25)
+            hip = await _join_hotspot(iface, hotspot_ssid, hotspot_pass, orig_ip, timeout=40.0)
+            if not hip:
+                return {"ok": False, "error": f"未能连上胶囊热点 {hotspot_ssid}，已自动恢复原 Wi-Fi"}
+            hotspot_ip_ref[0] = hip
+            _emit("已连上胶囊热点，等待高速传回录音…", 35)
+            try:
+                await asyncio.wait_for(all_done.wait(), timeout=600.0)
+            except TimeoutError:
+                return {
+                    "ok": False,
+                    "error": "Wi-Fi 快传超时，已保存已完成校验的文件并恢复原网络",
+                    "files": ws_results,
+                }
+            new_cnt = sum(1 for x in ws_results if x.get("status") == "new")
+            return {"ok": True, "mode": "wifi_manual", "downloaded_count": new_cnt, "files": ws_results}
+        finally:
+            ws_server.close()
+            try:
+                await cl.start_notify(N, enc_h)
+                await ble_send(WIFI_CLOSE_REQUEST, timeout=3.0)
+                await cl.stop_notify(N)
+            except Exception:
+                pass
+            try:
+                await cl.disconnect()
+            except Exception:
+                pass
+            restore_Info = await asyncio.to_thread(_restore_original_wifi, iface, hotspot_ssid, orig_ssid, restore_record)
+            _emit(f"Wi-Fi 已恢复（{restore_Info.get('original_ssid') or '原网络'}）", 100)
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fh.close()
+
+
+def sync_notepin_wifi_manual(on_progress: Optional[Callable[[str, int], None]] = None) -> Dict[str, Any]:
+    with _keep_mac_awake():
+        return asyncio.run(_run_manual_wifi_transfer_async(on_progress=on_progress))

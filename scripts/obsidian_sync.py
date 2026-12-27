@@ -69,7 +69,13 @@ def _prepare(root: Path, directory: Path) -> None:
         current.mkdir(exist_ok=True)
 
 
-def publish(source: Path, root: Path, overview_name: str, overview: str) -> dict:
+def publish(
+    source: Path,
+    root: Path,
+    overview_name: str,
+    overview: str,
+    extra_items: list[tuple[str, Path]] | None = None,
+) -> dict:
     """Run under the batch lock. Keep the last published hashes outside the vault."""
     root = root.resolve()
     source = source.resolve()
@@ -92,6 +98,8 @@ def publish(source: Path, root: Path, overview_name: str, overview: str) -> dict
         for group in ("ramblings", "meetings"):
             for file in sorted((source / group).glob("*.md")):
                 yield f"{group}/{file.name}", file
+        for key, file in (extra_items or []):
+            yield key, file
         yield overview_name, None
 
     for key, file in items():
@@ -133,3 +141,41 @@ def publish(source: Path, root: Path, overview_name: str, overview: str) -> dict
     elif result["conflicts"]:
         result["status"] = "conflict"
     return result
+
+
+def retire_unedited(source: Path, root: Path, keys: list[str]) -> dict:
+    """当人工改档移除某篇生成的会议草稿或逐字稿时：仅归档未手写修改过的副本，手写批注过的副本原地保留。"""
+    root = root.resolve()
+    source = source.resolve()
+    if root == source or root in source.parents or source in root.parents or not root.exists():
+        return {"archived": [], "preserved": []}
+    ledger = source / "config" / ("obsidian-" + _digest(os.fsencode(root)) + ".json")
+    try:
+        old = json.loads(ledger.read_bytes()) if ledger.exists() else {}
+        if not isinstance(old, dict):
+            old = {}
+    except ValueError:
+        old = {}
+    saved = dict(old)
+    archived: list[str] = []
+    preserved: list[str] = []
+    for key in keys:
+        target = root / key
+        current = _read(target)
+        if current is None:
+            saved.pop(key, None)
+            continue
+        if old.get(key) and old.get(key) == _digest(current):
+            arch_dst = root / "已归档旧稿" / key
+            _prepare(root, arch_dst.parent)
+            os.replace(target, arch_dst)
+            saved.pop(key, None)
+            archived.append(key)
+        else:
+            preserved.append(key)
+    if saved != old and ledger.parent.exists():
+        encoded = json.dumps(saved, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        with tempfile.NamedTemporaryFile(dir=ledger.parent, delete=False) as out:
+            out.write(encoded)
+        os.replace(out.name, ledger)
+    return {"archived": archived, "preserved": preserved}

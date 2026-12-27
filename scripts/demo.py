@@ -30,6 +30,7 @@ def demo(directory: Path):
     inbox = vault / "voice-inbox"
     settings["obsidian_sync"].update(enabled=True, voice_inbox_dir=str(inbox))
     settings["openpin"]["enabled"] = False
+    settings["notepin_driver"]["enabled"] = False
     settings["apple_voice_memos"]["recordings_dir"] = str(memos)
     (root / "config/settings.json").write_text(json.dumps(settings))
     (root / "config/pending_speakers.json").write_text(json.dumps({"pending": []}))

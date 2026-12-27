@@ -1,0 +1,1342 @@
+(function () {
+  "use strict";
+
+  // --- Native WKWebView Bridge ---
+  let nextCbId = 1;
+  const callbacks = new Map();
+
+  function postNative(payload) {
+    return new Promise((resolve, reject) => {
+      const cbId = nextCbId++;
+      callbacks.set(cbId, { resolve, reject });
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBridge) {
+        window.webkit.messageHandlers.nativeBridge.postMessage(Object.assign({ cbId }, payload));
+      } else {
+        callbacks.delete(cbId);
+        reject(new Error("当前未运行在 Voice Memory 原生容器内"));
+      }
+    });
+  }
+
+  window.__onNativeCallback = function (env) {
+    const entry = callbacks.get(env.cbId);
+    if (!entry) return;
+    callbacks.delete(env.cbId);
+    if (env.ok) {
+      entry.resolve(env.data);
+    } else {
+      entry.reject(new Error(env.error || "操作失败"));
+    }
+  };
+
+  function rpc(method, params) {
+    return postNative({ kind: "rpc", method: method, params: params || {} });
+  }
+
+  // --- App State ---
+  const state = {
+    activeTab: "overview",
+    recordings: [],
+    recordingsSummary: {},
+    currentEpisode: null,
+    device: {},
+    speakers: { self_display_name: "我", enrolled_speakers: [], anonymous_clusters: [] },
+    hotwords: { version_hash: "", terms: [], people: [], replacements: {}, per_episode_injection_cap: 60 },
+    system: {},
+    lastMicFilename: "",
+    activeJobId: null,
+    audioState: { playing: false, paused: false, episode_filename: "", offset_sec: 0, total_duration_sec: 0 },
+  };
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtSec(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (n) => (n < 10 ? "0" + n : "" + n);
+    return h > 0 ? `${pad(h)}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+  }
+
+  function fmtBytes(bytes) {
+    const b = Number(bytes) || 0;
+    if (b <= 0) return "-";
+    if (b < 1024 * 1024) return `${Math.round(b / 1024)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function toast(msg, type) {
+    const box = document.getElementById("toastContainer");
+    const el = document.createElement("div");
+    el.className = "toast " + (type || "");
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 4200);
+  }
+
+
+  const $ = id => document.getElementById(id);
+  const categories = ["工作讨论","闲谈与想法","生活相关"];
+  const typeClass = name => ["work","idea","life"][categories.indexOf(name)] || "";
+  const paths = {
+    library:"M5 7v10M9.5 3v18M14 6v12M18.5 9v6",
+    wave:"M3 10v4M7.5 6v12M12 2v20M16.5 7v10M21 9v6",
+    book:"M12 6Q7 3 2 5v14Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20",
+    mic:"M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0ZM5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6",
+    text:"M3 5h12M9 5v14M6 19h6M16 11a4 4 0 1 0 4 4M20 11v8",
+    settings:"M4 7h3m5 0h8M4 17h8m5 0h3M7 7a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M12 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0",
+    pin:"M7 7a5 5 0 0 1 10 0v10a5 5 0 0 1-10 0ZM12 6v2",
+    refresh:"M20 10A8 8 0 1 0 19 16M20 4v6h-6",
+    search:"M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15l6 6",
+    calendar:"M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4M17 3v4M3 10h18",
+    filter:"M3 5h18M6 12h12M9 19h6",
+    edit:"M4 16 17 3q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4",
+    play:"M7 4v16l13-8Z", pause:"M7 5v14M17 5v14", plus:"M12 4v16M4 12h16",
+    link:"M10 13a5 5 0 0 0 7 .3l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7-.3l-3 3a5 5 0 0 0 7 7l2-2",
+    check:"m4 12 5 5L20 6", more:"M5 12h.1M12 12h.1M19 12h.1",
+    close:"M6 6 18 18M18 6 6 18", arrow:"M5 12h14m-6-6 6 6-6 6",
+    clock:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2",
+    note:"M5 3h14v12l-6 6H5ZM13 21v-6h6M9 8h6M9 12h3",
+    file:"M3 5h7l2 3h9v12H3Z"
+  };
+  const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true" class="ico ${name}"><path d="${paths[name]}"/></svg>`;
+  const option = (k,v) => `<option ${k===v?"selected":""}>${esc(k)}</option>`;
+  const options = (list,v) => list.map(k=>option(k,v)).join("");
+  function show(id,visible) { $(id).classList.toggle("hidden",!visible); }
+  function safe(action) {
+    return async (...args) => {try {await action(...args);} catch (e) {toast(e.message,"error");}};
+  }
+  function modal(title, body, onSave, label="保存") {
+    const dialog=$("modal"), form=$("modalForm");
+    form.innerHTML=`<div class="flex between"><h2>${esc(title)}</h2><button type="button" class="btn plain" data-dismiss aria-label="关闭">${icon("close")}</button></div>${body}
+       <div class="error" id="modalError"></div>${onSave?`<div class="flex end"><button type="button" class="btn" data-dismiss>取消</button><button class="btn primary" type="submit">${esc(label)}</button></div>`:""}`;
+    form.querySelectorAll("[data-dismiss]").forEach(b=>b.onclick=()=>dialog.close());
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if(!onSave) return;
+      event.submitter.disabled=true;
+      try { await onSave(); dialog.close(); }
+      catch (e) { $("modalError").textContent=e.message; event.submitter.disabled=false; }
+    };
+    if(!dialog.open) dialog.showModal();
+  }
+  const headings={overview:"全部会话",knowledge:"隐性知识",speakers:"声纹管理",hotwords:"姓名与术语",system:"更多"};
+  Object.assign(state,{category:"",docs:[],auto:{},selected:"",detailTab:"turns",group:"",query:"",doc:"",ticket:0});
+  function switchTab(tab,category=""){
+    state.activeTab=tab;
+    if(tab==="overview") state.category=category;
+    document.querySelectorAll(".nav-item").forEach(b=>b.classList.toggle("active",
+      tab==="overview" && category ? b.dataset.cat===category : b.dataset.tab===tab));
+    document.querySelectorAll(".tab-panel").forEach(panel=>panel.classList.toggle("active",panel.id==="panel-"+tab));
+    $("pageHeading").textContent=category || headings[tab];
+    show("btnRunBatch",tab==="overview");
+    if(tab==="overview") renderOverview();
+    if(tab==="knowledge") renderDocs();
+    updateAudio(state.audioState);
+  }
+  function renderDeviceSummary(){
+    const d=state.device, a=state.auto;
+    $("devDot").classList.toggle("online",!!d.connected);
+    $("battery").textContent=d.connected && d.battery!=null?d.battery+"%":"";
+    $("devMetaText").textContent=(a.enabled||a.scheduled) ? a.message : d.connected?"已连接":"未连接";
+    $("btnSidebarConnect").textContent=d.connected?"刷新":"连接";
+    $("autoSync").checked=$("autoSyncMore").checked=!!a.enabled;
+    $("login").checked=!!a.login;
+    $("activity").textContent=a.enabled && ["recording","finishing","transcribing","receiving"].includes(a.phase)?a.message:"";
+    $("btnRunBatch").disabled=!!a.transcribing;
+    $("btnSidebarSync").disabled=!!a.transcribing || a.phase==="receiving";
+    renderDeviceSettings();showOrganization();
+  }
+  function renderDeviceSettings(){
+    const d=state.device,a=state.auto;
+    const paired=d.serial_tail ? "尾号 "+d.serial_tail : "未配对";
+    $("systemDeviceDetail").innerHTML=kv([
+      ["配对设备",paired],["蓝牙",d.connected ? (d.is_recording?"录音中":"已连接"):"未连接"],
+      ["设备电量",d.connected && d.battery!=null?d.battery+"%":"暂无数据"],
+      ["固件版本",d.firmware_version || "暂无数据"],
+      ["Apple 查找",d.find_my_enabled==null?"暂无数据":d.find_my_enabled?"已开启":"已关闭"],
+      ["上次自动处理",a.last_run?.replace("T"," ")||"暂无记录"]
+    ]);
+  }
+  function kv(rows){return rows.map(([a,b])=>`<div><span>${esc(a)}</span><strong>${esc(b)}</strong></div>`).join("");}
+  const keyOf=x=>x.episode_filename||x.id;
+  const sourceName=x=>({apple_voice_memos:"语音备忘录",openpin_notepin_s:"NotePin S"})[x.source]||"本地导入";
+  const hasLinks=x=>!!x.insights?.length || !!x.note || Object.keys(x.links||{}).length>0;
+  const stored=x=>x.raw_audio_exists && x.item_type!=="unimported_source" ? "已留存" : x.item_type==="unimported_source"?"待导入":"原音缺失";
+  const status=x=>x.episode_filename&&x.episode_filename===state.organizer?.active?"整理中":x.has_summary?"已整理":x.transcribe_status==="done" ? (x.turns_count?"已转写":"无文字") :
+    x.transcribe_status==="skipped" ? "已留存" : x.transcribe_status==="in_progress"?"待恢复":"待转写";
+  const start=x=>Number(x.raw_offset_start_sec)||0;
+  const duration=x=>Math.max(0,Math.min(x.raw_offset_end_sec||Infinity,x.raw_audio_duration_sec||Infinity)-start(x));
+  function lengthOf(x){return Number.isFinite(duration(x))?duration(x):x.speech_seconds||0;}
+  function localDate(offset=0){
+    const d=new Date(); d.setDate(d.getDate()+offset);
+    return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+  }
+  function dateLabel(date){
+    if(date===localDate()) return "今天";
+    if(date===localDate(-1)) return "昨天";
+    const d=new Date(date+"T12:00:00");
+    if(isNaN(d)) return "其他日期";
+    return d.toLocaleDateString("zh-CN",{year:date.slice(0,4)===localDate().slice(0,4)?undefined:"numeric",month:"long",day:"numeric",weekday:"short"});
+  }
+  function mark(text,query){
+    if(!query) return esc(text);
+    const re=new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"ig");
+    let last=0,result="";
+    for(const match of String(text).matchAll(re)){
+      result+=esc(text.slice(last,match.index))+"<mark>"+esc(match[0])+"</mark>";
+      last=match.index+match[0].length;
+    }
+    return result+esc(text.slice(last));
+  }
+  function selected(){return state.recordings.find(x=>keyOf(x)===state.selected);}
+  function resetFilter(){
+    for(const id of ["overviewSearch","source","status","fromDate","toDate"]) $(id).value="";
+    $("period").value="all"; show("filterOptions",false); $("moreFilter").setAttribute("aria-expanded","false");
+    renderOverview();
+  }
+  function filtered(q){
+    const source=$("source").value, filter=$("status").value, period=$("period").value;
+    const custom=period==="custom";
+    const from=custom?$("fromDate").value:period==="all"?"":localDate(1-Number(period));
+    const to=custom?$("toDate").value:period==="all"?"":localDate();
+    return state.recordings.filter(x=>{
+      if((state.category && state.category!==x.category)||(source && x.source!==source))return false;
+      if((from && x.date<from)||(to && x.date>to))return false;
+      if(filter && !({pending:["pending","in_progress"].includes(x.transcribe_status),done:x.transcribe_status==="done"&&x.turns_count,
+        todo:x.turns_count&&!x.has_summary, linked:hasLinks(x),unlinked:!hasLinks(x),kept:stored(x)==="已留存"})[filter])return false;
+      return !q||[x.title,x.summary,x.note,x.search_text,...(x.speakers||[])].some(v=>v?.toLowerCase().includes(q));
+    });
+  }
+  function renderOverview(force=false){
+    const q=$("overviewSearch").value.trim().toLowerCase(), source=$("source").value, filter=$("status").value, period=$("period").value;
+    const from=$("fromDate").value,to=$("toDate").value;
+    show("resetFilter",!!(q||source||filter||period!=="all"));
+    $("moreFilter").classList.toggle("chosen",!!(source||filter));
+    $("periodLabel").textContent=periods[period]||(from===to?from:from.slice(2).replaceAll("-","/")+" 至 "+to.slice(2).replaceAll("-","/"));
+    $("dateButton").title=periods[period]||from+" 至 "+to;
+    $("searchLabel").textContent=q||"搜索主题、姓名或原话";
+    const list=filtered(q);
+    const old=state.selected, oldQuery=state.query;
+    state.query=q;
+    if(!list.some(x=>keyOf(x)===old))state.selected=list.length?keyOf(list[0]):"";
+    const box=$("recordingList");
+    if(!list.length){
+      state.currentEpisode=null; state.ticket++;
+      const msg=from&&to&&from>to?"开始日期晚于结束日期":state.recordings.length?"没有符合条件的会话":"还没有录音";
+      box.innerHTML=`<div class="empty-state">${msg}${state.recordings.length?'<button class="btn" id="clearAll">查看全部会话</button>':''}</div>`;
+      if($("clearAll"))$("clearAll").onclick=()=>{state.category="";resetFilter();switchTab("overview");};
+      $("readerMain").innerHTML=`<div class="empty-state">${icon("wave")}${state.recordings.length?"试试其他日期或关键词":"同步胶囊或转写新录音后，在这里回听。"}</div>`;
+      return;
+    }
+    let day="";
+    box.innerHTML=list.map(x=>{
+      const idx=x.search_text?.toLowerCase().indexOf(q)??-1;
+      const excerpt=q&&idx>=0 ? (idx>10?"…":"")+x.search_text.slice(Math.max(0,idx-10),idx+38) : "";
+      const head=day!==x.date?`<div class="day">${esc(dateLabel(x.date))}</div>`:"";
+      day=x.date;
+      return head+`<button class="record ${keyOf(x)===state.selected?"selected":""}" data-record="${esc(keyOf(x))}">
+        <div class="record-title">${mark(x.title,q)}</div>
+        ${excerpt?`<div class="excerpt">${mark(excerpt,q)}</div>`:""}
+        <div class="meta">${x.category?`<span class="tag ${typeClass(x.category)}">${esc(x.category)}</span>`:""}
+          <span>${esc(x.wall_start.slice(11,16))}</span>${lengthOf(x)?`<span>${fmtSec(lengthOf(x))}</span>`:""}
+          <span class="right">${hasLinks(x)?icon("link"):""}${status(x)}</span>
+        </div></button>`;
+    }).join("");
+    if(old!==state.selected||oldQuery!==q||force===true)openSession(state.selected,old!==state.selected||oldQuery!==q);
+    if(old!==state.selected||oldQuery!==q)box.scrollTop=0;
+  }
+  async function openSession(key,reset=true){
+    state.selected=key;
+    const item=selected(), ticket=++state.ticket;
+    if(!item)return;
+    if(reset)state.detailTab="turns";
+    document.querySelectorAll("[data-record]").forEach(b=>b.classList.toggle("selected",b.dataset.record===key));
+    state.currentEpisode=null;
+    $("readerMain").innerHTML='<div class="empty-state">正在读取会话…</div>';
+    if(!item.episode_filename){
+      $("readerMain").innerHTML=`<div class="hero"><h2>${esc(item.title)}</h2><p>${esc(item.wall_start)} · ${sourceName(item)} · ${stored(item)} · ${fmtBytes(item.raw_audio_bytes)}</p>
+      <div class="flex">${item.raw_audio_exists&&item.raw_audio_rel?`<button class="btn" data-play-ep="" data-raw="${esc(item.raw_audio_rel)}" data-play-title="${esc(item.title)}">回听原音</button>`:""}
+      ${item.transcribe_status!=="skipped"?'<button class="btn primary" data-trigger-batch>转写新录音</button>':""}</div></div>`;
+      return;
+    }
+    try{
+      const detail=await rpc("episodes.get",{episode_filename:key});
+      if(ticket!==state.ticket)return;
+      state.currentEpisode={...item,...detail};
+      renderReaderMain();
+    }catch(e){if(ticket===state.ticket)$("readerMain").innerHTML=`<div class="empty-state">${esc(e.message)}</div>`;}
+  }
+
+
+  function renderReaderMain(){
+    const x=state.currentEpisode;
+    if(!x)return;
+    const date=x.wall_start.slice(0,16).replaceAll("-","/"),size=fmtBytes(x.raw_audio_bytes);
+    const header=`<div class="hero">
+        <div class="flex between">
+          <div class="flex wrap"><label class="tag ${typeClass(x.category)}"><select id="category" aria-label="会话分类">${options(categories,x.category)}</select></label>
+            <small>${esc(date)} · ${sourceName(x)}</small></div>
+          <button id="sessionMore" aria-label="更多会话操作" title="更多" class="btn plain">${icon("more")}</button>
+        </div>
+        <div class="title-row"><h2>${mark(x.title,state.query)}</h2><button class="btn plain" id="editSession" aria-label="编辑主题与摘要" title="编辑主题与摘要">${icon("edit")}</button></div>
+        <div class="meta"><span>${icon("check")}${status(x)}</span><span>${stored(x)}</span>${x.raw_audio_bytes?`<span title="原始文件大小">${size}</span>`:""}
+        ${x.obsidian_status==="conflict_pending_merge"?'<span>笔记待合并</span>':""}</div>
+        ${x.raw_audio_exists?`<div class="player">
+          <button id="play" aria-label="播放" title="播放或暂停">${icon("play")}</button>
+          <div class="track"><div id="bars"></div><input id="seek" type="range" min="0" step="0.1" max="${lengthOf(x)}" value="0" aria-label="定位原音"></div>
+          <div class="times"><span id="elapsed">00:00</span> / ${fmtSec(lengthOf(x))}</div></div>`:""}
+        </div>`;
+    const isLinked=state.detailTab==="links";
+    $("readerMain").innerHTML=header+`<div class="tabs"><button id="textTab" class="${isLinked?"":"current"}">逐字稿</button>
+          <button id="linkTab" class="${isLinked?"current":""}">关联知识${hasLinks(x)?'<i class="has-link"></i>':""}</button>
+          <button id="writeNote" class="btn text">${icon("note")}记心得</button></div>
+          <div id="content" class="scroll"></div>`;
+    $("category").onchange=safe(async e=>{
+      try{await saveSession(x,{category:e.target.value});}catch(err){e.target.value=x.category;throw err;}
+    });
+    $("editSession").onclick=()=>editSession(x);
+    $("writeNote").onclick=()=>editNote(x);
+    $("sessionMore").onclick=()=>sessionMore(x);
+    $("textTab").onclick=()=>detailContent("turns");
+    $("linkTab").onclick=()=>detailContent("links");
+    if(x.raw_audio_exists){
+      $("play").onclick=safe(()=>isCurrentAudio()?postNative({kind:"audio",action:"togglePause"}):playAt(x,start(x)));
+      $("seek").oninput=e=>progress(Number(e.target.value));
+      $("seek").onchange=safe(e=>playAt(x,Number(e.target.value)+start(x)));
+      const bars=$("bars");
+      setTimeout(safe(async()=>{
+        if(!bars.isConnected)return;
+        const result=await rpc("audio.waveform",{episode_filename:x.episode_filename});
+        if(!bars.isConnected||!result.bars?.length)return;
+        bars.classList.add("ready");
+        bars.innerHTML=result.bars.map(h=>`<i style="height:${Math.max(6,h)}%"></i>`).join("");
+        updateAudio(state.audioState);
+      }),160);
+    }
+    detailContent(state.detailTab);
+    updateAudio(state.audioState);
+  }
+  function detailContent(tab){
+    const x=state.currentEpisode,q=state.query,box=$("content");
+    state.detailTab=tab;
+    $("textTab").classList.toggle("current",tab==="turns");
+    $("linkTab").classList.toggle("current",tab==="links");
+    box.scrollTop=0;
+    if(tab==="links"){
+      box.innerHTML=`${(x.insights||[]).map(k=>`<div class="summary"><h3>${esc(k.situation)}</h3><p>${esc(k.lesson)} ${esc(k.boundary)}</p><small>${esc(k.time)}　${esc(k.quote)}</small></div>`).join("")}<div class="rowHeading"><h3>个人心得</h3><button id="editNote" class="btn text">${x.note?"编辑":"添加"}</button></div>
+        <div class="prose">${x.note?mark(x.note,q):"还没有记录心得。"}</div>
+        <div class="rowHeading"><h3>知识库</h3><button class="btn text" id="associate">${icon("link")}管理关联</button></div>
+        ${state.docs.filter(d=>x.links[d.key]).map(d=>`<button class="linked" data-doc="${esc(d.key)}"><span>${esc(d.title)}</span><small>${esc(d.kind)} · ${esc(x.links[d.key])}</small>${icon("arrow")}</button>`).join("")||'<p>可以关联已有的隐性知识、会议纪要或专题。</p>'}`;
+      $("editNote").onclick=()=>editNote(x);
+      $("associate").onclick=()=>associate(x);
+      return;
+    }
+    const summary=x.summary||x.excerpt||"";
+    box.innerHTML=`<div class="summary">
+      <div class="flex between"><h3>${icon("note")}${x.summary?"会话摘要":x.excerpt?"原文摘录":"会话摘要"}</h3>
+      <button class="btn text" id="editSummary">${summary?"编辑":"添加"}</button></div>
+      <div class="prose">${mark(summary,q)||"还没有摘要"}</div></div>
+      <div id="readerTurnsList">${x.turns.map((t,i)=>{
+        const self=t.speaker===state.speakers.self_display_name||t.speaker.includes("（我）")||t.speaker==="我";
+        const name=self?"我":t.speaker.replace("未标记说话人","说话人 ");
+        const avatar=self?"我":t.is_anonymous?name.match(/\d+$/)?.[0]||"?" :name.slice(0,1);
+        return `<div class="turn-row ${self?"self":""}" data-turn-offset="${t.offset_sec}">
+          <span class="avatar">${esc(avatar)}</span>
+          <div><div class="turn-meta">
+            <strong>${mark(name,q)}</strong>
+            <button class="timestamp" title="从这里回听" data-turn="${i}" ${x.raw_audio_exists?"":"disabled"}>${icon("play")}${esc(t.wall_time)}</button>
+            <button class="hover" data-fix="${i}">${t.is_anonymous?"标注姓名":"纠正"}</button>
+            <button class="hover right" title="摘录到个人心得" aria-label="摘录到个人心得" data-quote="${i}">${icon("note")}</button>
+          </div><div class="turn-body">${mark(t.text,q)}</div></div>
+        </div>`;
+      }).join("")||'<div class="empty-state">没有识别出文字，可以直接回听原音。</div>'}</div>`;
+    $("editSummary").onclick=()=>editSession(x);
+    if(q){
+      const hit=box.querySelector(".turn-body mark");
+      if(hit)box.scrollTop=Math.max(0,hit.getBoundingClientRect().top-box.getBoundingClientRect().top-72);
+    }
+  }
+  async function saveSession(x,changes){
+    if(!Object.keys(changes).length)return;
+    await rpc("sessions.save",{episode_filename:x.episode_filename,version:x.version,...changes});
+    await reloadLibrary();
+    toast("已保存","success");
+  }
+  function editSession(x){
+    modal("编辑会话",`<label>主题<input required maxlength="100" id="newTitle" value="${esc(x.title)}"></label>
+      <label>摘要<textarea id="newSummary" maxlength="2400" rows="6">${esc(x.summary)}</textarea></label>`,()=>{
+      const patch={};
+      if($("newTitle").value.trim()!==x.title)patch.title=$("newTitle").value.trim();
+      if($("newSummary").value.trim()!==x.summary)patch.summary=$("newSummary").value.trim();
+      return saveSession(x,patch);
+    });
+  }
+  function editNote(x,quote=""){
+    modal("个人心得",`<p>${esc(x.title)} · 保存在这台 Mac 上</p><textarea id="note" rows="8" maxlength="16000" placeholder="写下判断、适用条件或下次想试的做法">${esc([x.note,quote].filter(Boolean).join("\n\n"))}</textarea>`,
+      async()=>{state.detailTab="links";await saveSession(x,{note:$("note").value});});
+  }
+  function associate(x){
+    modal("关联知识",`<p>引用这条录音的资料会自动显示。其他资料可以手动选择。</p>
+      <div class="checks">${state.docs.map(d=>{
+        const active=x.links[d.key], automatic=active&&active!=="手动关联";
+        return `<label><input type="checkbox" value="${esc(d.key)}" ${active?"checked":""} ${automatic?"disabled":""}><span>${esc(d.title)}<small>${esc(active||d.kind)}</small></span></label>`;
+      }).join("")||"还未读取到个人知识库"}</div>`,state.docs.length?()=>{
+        const links=Array.from(document.querySelectorAll(".checks input:checked:not(:disabled)"),e=>e.value);
+        return saveSession(x,{links:[...links,...x.manual_links.filter(k=>x.links[k]!=="手动关联")]});
+      }:null);
+  }
+  function sessionMore(x){
+    const sync={disabled:"同步已关闭",synced:"已同步",not_synced:"待同步",handwritten_preserved:"已保留批注",conflict_pending_merge:"待合并",local_only:"仅本机",duplicate_backup:"备用录音"};
+    modal("会话文件",`<div class="kv">${kv([["原音",stored(x)],["原始文件",fmtBytes(x.raw_audio_bytes)],["Obsidian",sync[x.obsidian_status]||"暂无记录"]])}</div>
+      <div class="flex"><button class="btn" type="button" data-reveal-rel="episodes/${esc(x.episode_filename)}">${icon("file")}定位逐字稿</button>
+      ${x.raw_audio_exists?`<button class="btn" type="button" data-reveal-rel="${esc(x.raw_audio_rel)}">定位原音</button>`:""}</div>`);
+  }
+  const isCurrentAudio=()=>state.currentEpisode&&state.currentEpisode.episode_filename===state.audioState.episode_filename&&(state.audioState.playing||state.audioState.paused);
+  async function playAt(x,offset){
+    $("abEpisodeTitle").textContent=x.title;
+    const end=start(x)+lengthOf(x);
+    offset=Math.min(Math.max(start(x),offset),Math.max(start(x),end-0.2));
+    await postNative({kind:"audio",action:"play",episodeFilename:x.episode_filename,offsetSec:offset,durationSec:end-offset});
+  }
+  function progress(sec){
+    if(!$("seek"))return;
+    $("elapsed").textContent=fmtSec(sec);
+    $("seek").value=sec;
+    const ratio=sec/Math.max(1,Number($("seek").max));
+    $("bars").style.setProperty("--progress",ratio*100+"%");
+    const bars=$("bars").children;
+    for(let i=0;i<bars.length;i++)bars[i].classList.toggle("played",i<bars.length*ratio);
+  }
+  function updateAudio(st){
+    const current=isCurrentAudio();
+    const playing=st.playing||st.paused;
+    const inline=current&&state.activeTab==="overview";
+    show("audioPlayerBar",playing&&!inline);
+    $("btnAudioToggle").textContent=st.paused?"继续":"暂停";
+    $("abTimeText").textContent=fmtSec(st.offset_sec);
+    if($("play")){
+      $("play").innerHTML=icon(current && st.playing?"pause":"play");
+      $("play").setAttribute("aria-label",current&&st.playing?"暂停":"播放");
+      if(document.activeElement!==$("seek")||!$("seek").matches(":active"))progress(current?Math.max(0,st.offset_sec-start(state.currentEpisode)):0);
+    }
+    if(inline)highlightPlayingTurn(st.offset_sec);
+    else document.querySelector(".turn-row.playing")?.classList.remove("playing");
+  }
+  window.__onNativeAudioState=st=>{
+    state.audioState=st;
+    if(st.error)toast(st.error,"error");
+    updateAudio(st);
+  };
+  function highlightPlayingTurn(sec){
+    const rows=$("readerTurnsList")?.children;
+    if(!rows?.length)return;
+    let lo=0,hi=rows.length;
+    while(lo<hi){
+      const m=(lo+hi)>>1;
+      if(Number(rows[m].dataset.turnOffset)<=sec+0.2)lo=m+1;
+      else hi=m;
+    }
+    const active=rows[lo-1],prev=document.querySelector(".turn-row.playing");
+    if(prev===active)return;
+    prev?.classList.remove("playing");
+    active?.classList.add("playing");
+    if(active && Date.now()>(state.manualScroll||0)){
+      const box=$("content"),r=active.getBoundingClientRect(),b=box.getBoundingClientRect();
+      if(r.top<b.top||r.top>b.bottom-60)box.scrollTo({top:box.scrollTop+r.top-b.top-12,behavior:"smooth"});
+    }
+  }
+
+
+  function readable(text){
+    return text.replace(/^---\n[\s\S]*?\n---\n/,"").replace(/\[([^\n]*?)\]\([^)]+\)/g,"$1")
+      .replace(/\[\[([^\]]+)\]\]/g,"$1").replace(/\*\*|`/g,"").replace(/^[-|: ]+$/gm,"").trim();
+  }
+  function renderDocs(){
+    const q=$("queryDocs").value.trim().toLowerCase(),kind=$("docKind").value;
+    const notes=state.recordings.filter(x=>x.note).map(x=>({title:x.title,key:"note/"+keyOf(x),kind:"个人心得",body:x.note}));
+    const docs=[...notes,...state.docs].filter(d=>(!kind||kind===d.kind)&&(!q||(d.title+d.body).toLowerCase().includes(q)));
+    const doc=docs.find(d=>d.key===state.doc)||docs[0];
+    state.doc=doc?.key||"";
+    $("docList").innerHTML=docs.map(d=>`<button class="record ${d===doc?"selected":""}" data-doc="${esc(d.key)}"><div class="record-title">${mark(d.title,q)}</div><small>${d.kind}</small></button>`).join("")||'<p class="empty-state">没有找到资料</p>';
+    if(!doc){$("docDetail").innerHTML='<div class="empty-state">在会话中记录的心得也会显示在这里。</div>';return;}
+    const related=state.recordings.filter(x=>x.links?.[doc.key]||"note/"+keyOf(x)===doc.key);
+    const lines=readable(doc.body).split("\n").filter(s=>s.trim()&&!s.startsWith("# "));
+    $("docDetail").innerHTML=`<div class="document"><small>${doc.kind}</small><h2>${esc(doc.title)}</h2>
+      ${related.length?`<div class="related"><h3>相关会话</h3>${related.map(x=>`<button data-jump="${esc(keyOf(x))}">${icon("wave")}${esc(x.title)}<small>${esc(x.wall_start.slice(5,16))}</small></button>`).join("")}</div>`:""}
+      ${lines.map(line=>{
+        const tag=line.startsWith("#")?"h3":"p";
+        return `<${tag}>${mark(line.replace(/^#+\s*|^>\s*/,"").replace(/^\s*-\s+/,"• "),q)}</${tag}>`;
+      }).join("")}</div>`;
+    $("docDetail").scrollTop=0;
+  }
+  function renderHotwords(){
+    const h=state.hotwords,group=state.group;
+    if(!h.groups)return;
+    $("glossaryBar").innerHTML=["",...h.groups].map((g,i)=>`<button class="btn ${group===g?"chosen":"plain"}" data-group="${i}">${esc(g||"全部")}</button>`).join("")+
+      `<button class="btn text" id="newGroup">${icon("plus")}新建分组</button>${group?'<button class="btn plain" id="editGroup">管理分组</button>':""}`;
+    $("termGroup").innerHTML=options(h.groups,group);
+    $("people").innerHTML=h.people.map((name,i)=>group&&h.person_groups[name]!==group?"":`<div class="person"><span class="avatar">${esc(name[0])}</span>${esc(name)}
+       <select aria-label="${esc(name)}的分组" data-person="${i}">${options(h.groups,h.person_groups[name])}</select></div>`).join("")||"<p>此分组还没有已登记的姓名。</p>";
+    $("terms").innerHTML=h.groups.filter(g=>!group||g===group).map(g=>`<h3>${esc(g)}</h3><div class="chips">${h.terms.map((t,i)=>h.term_groups[t]!==g?"":`<button data-term="${i}">${esc(t)}</button>`).join("")||"<small>暂无术语</small>"}</div>`).join("");
+    $("rules").innerHTML=Object.entries(h.replacements).map(([k,v])=>`<button data-rule="${esc(k)}">${esc(k)} → ${esc(v)} ${icon("close")}</button>`).join("");
+    $("newGroup").onclick=()=>groupForm("");
+    if($("editGroup"))$("editGroup").onclick=()=>groupForm(group);
+  }
+  async function words(change,newGroup=state.group){
+    if(state.savingWords)throw new Error("正在保存词典");
+    const copy=structuredClone(state.hotwords);
+    change(copy);
+    state.savingWords=true;
+    const {terms,people,replacements,groups,person_groups,term_groups,work_group,version_hash}=copy;
+    try{
+      state.hotwords=await rpc("hotwords.save",{terms,people,replacements,expected_version_hash:version_hash,
+        grouping:{groups,person_groups,term_groups,work_group}});
+      state.group=newGroup;
+    }finally{state.savingWords=false;renderHotwords();}
+  }
+  function groupForm(old){
+    const remaining=state.hotwords.groups.filter(g=>g!==old);
+    modal(old?"管理分组":"新建分组",`<label>分组名称<input id="groupName" maxlength="32" required value="${esc(old)}"></label>
+      ${old&&remaining.length?`<details><summary>删除分组</summary><label>将姓名与术语移至<select id="moveGroup">${options(remaining)}</select></label>
+      <button class="btn danger" type="button" id="removeGroup">移动后删除此分组</button></details>`:""}`,()=>apply(false));
+    function apply(remove){
+      const next=remove?$("moveGroup").value:$("groupName").value.trim();
+      return words(h=>{
+        if(old){
+          h.groups=remove?remaining:h.groups.map(g=>g===old?next:g);
+          for(const labels of [h.person_groups,h.term_groups])for(const k in labels)if(labels[k]===old)labels[k]=next;
+          if(h.work_group===old)h.work_group=remove?"":next;
+        }else h.groups.push(next);
+      },next);
+    }
+    if($("removeGroup"))$("removeGroup").onclick=async()=>{try{await apply(true);$("modal").close();}catch(e){$("modalError").textContent=e.message;}};
+  }
+  function termForm(term){
+    modal("编辑术语",`<label>术语<input id="termName" maxlength="96" value="${esc(term)}" required></label>
+      <label>分组<select id="termDest">${options(state.hotwords.groups,state.hotwords.term_groups[term])}</select></label>
+      <button type="button" id="delTerm" class="btn danger">移除术语</button>`,()=>words(h=>{
+        const val=$("termName").value.trim();
+        if(!val||(val!==term&&h.terms.includes(val)))throw new Error("请填写未重复的术语");
+        h.terms[h.terms.indexOf(term)]=val;
+        delete h.term_groups[term];h.term_groups[val]=$("termDest").value;
+      }));
+    $("delTerm").onclick=safe(async()=>{await words(h=>{h.terms=h.terms.filter(t=>t!==term);delete h.term_groups[term];});$("modal").close();});
+  }
+  const periods={all:"全部时间","1":"今天","7":"近 7 天","30":"近 30 天"};
+  const asDay=d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+  function chooseDates(){
+    const picker=$("calendarPicker"), today=localDate();
+    const shown=$("period").value==="custom";
+    let startDay=shown?$("fromDate").value:"",endDay=shown?$("toDate").value:"";
+    const base=new Date((startDay||today)+"T12:00:00");
+    let view=new Date(base.getFullYear(),base.getMonth(),1,12);
+    const existing=new Set(state.recordings.map(x=>x.date));
+    function month(delta){
+      const y=view.getFullYear(),m=view.getMonth()+delta,first=new Date(y,m,1,12);
+      const cells=Array.from({length:42},(_,i)=>{
+        const date=new Date(y,m,i-first.getDay()+1,12),key=asDay(date);
+        if(date.getMonth()!==first.getMonth())return `<span class="dim">${date.getDate()}</span>`;
+        return `<button data-date="${key}" aria-label="${key}" class="${key===today?"today":""} ${existing.has(key)?"recorded":""}"
+           ${key>today?"disabled":""}>${date.getDate()}</button>`;
+      }).join("");
+      return `<section><h3>${first.getFullYear()} 年 ${first.getMonth()+1} 月</h3><div class="week">${[..."日一二三四五六"].map(x=>`<span>${x}</span>`).join("")}</div><div class="days">${cells}</div></section>`;
+    }
+    function shade(preview){
+      let a=startDay,b=endDay||preview||"";
+      if(b&&b<a)[a,b]=[b,a];
+      for(const el of picker.querySelectorAll("[data-date]")){
+        const k=el.dataset.date;
+        el.classList.toggle("selected",k===a||k===b);
+        el.classList.toggle("inside",!!b&&k>a&&k<b);
+        el.setAttribute("aria-pressed",String(k===a||k===b));
+      }
+    }
+    function draw(){
+      picker.innerHTML=`<div class="quick flex">${["all","1","7","30"].map(k=>`<button class="btn btn-xs ${$("period").value===k?"chosen":""}" data-period="${k}">${periods[k]}</button>`).join("")}
+        <small class="right">${startDay?startDay+" 至 "+(endDay||"结束日期"):"开始日期　至　结束日期"}</small></div>
+        <div class="months"><div class="arrows"><button aria-label="上一年" data-move="-12">«</button><button aria-label="上个月" data-move="-1">‹</button></div>
+        ${month(0)}${month(1)}
+        <div class="arrows next"><button aria-label="下个月" data-move="1">›</button><button aria-label="下一年" data-move="12">»</button></div></div>
+        <div class="flex between calFoot"><small>● 有录音的日期</small><small>${startDay&&!endDay?"再次点击同一天可只看当天":"依次选择开始与结束日期"}</small></div>`;
+      shade();
+    }
+    function apply(value){
+      $("period").value=value;
+      $("fromDate").value=value==="custom"?startDay:"";
+      $("toDate").value=value==="custom"?endDay:"";
+      picker.close();renderOverview();
+    }
+    picker.onclick=e=>{
+      if(e.target===picker){const r=picker.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)picker.close();return;}
+      const b=e.target.closest("button"); if(!b||b.disabled)return;
+      const d=b.dataset;
+      if(d.period)return apply(d.period);
+      if(d.move){view.setMonth(view.getMonth()+Number(d.move));draw();return;}
+      if(!d.date)return;
+      if(!startDay||endDay){startDay=d.date;endDay="";draw();return;}
+      [startDay,endDay]=[startDay,d.date].sort();apply("custom");
+    };
+    picker.onmouseover=e=>{if(startDay&&!endDay&&e.target.dataset.date&&!e.target.disabled)shade(e.target.dataset.date);};
+    draw();
+    const b=$("dateButton").getBoundingClientRect();
+    picker.showModal();
+    picker.style.left=Math.max(10,Math.min(innerWidth-picker.offsetWidth-12,b.left-7))+"px";
+    picker.style.top=Math.max(8,Math.min(innerHeight-picker.offsetHeight-12,b.bottom+9))+"px";
+    $("dateButton").setAttribute("aria-expanded","true");
+    picker.onclose=()=>$("dateButton").setAttribute("aria-expanded","false");
+  }
+  function searchSessions(){
+    const dialog=$("searchWindow"),input=$("searchPhrase"),box=$("hits");
+    input.value=$("overviewSearch").value;
+    let index=0,results=[];
+    function highlight(){
+      const list=box.querySelectorAll("button");
+      list.forEach((b,i)=>b.classList.toggle("activeHit",i===index));
+      list[index]?.scrollIntoView({block:"nearest"});
+    }
+    function render(){
+      const q=input.value.trim().toLowerCase();
+      index=0;results=filtered(q);
+      $("searchHint").textContent=(q?"匹配的会话":"最近的会话")+"　·　"+(state.category||"全部分类")+"　·　"+$("periodLabel").textContent;
+      box.innerHTML=results.map((x,i)=>{
+        const field=[x.search_text,x.summary,x.note,x.speakers?.join("　")].find(s=>s&&q&&s.toLowerCase().includes(q))||x.summary||x.excerpt||"";
+        const j=Math.max(0,field.toLowerCase().indexOf(q));
+        return `<button data-hit="${i}"><div class="flex"><strong>${mark(x.title,q)}</strong><small class="right">${esc(x.wall_start.slice(0,16))}</small></div>
+          <div class="snippet">${j>24?"…":""}${mark(field.slice(Math.max(0,j-24),j+76),q)}</div></button>`;
+      }).join("")||'<div class="empty-state">没有符合条件的会话，可以修改关键词或清除筛选。</div>';
+      box.scrollTop=0;highlight();
+    }
+    function go(i){
+      if(!results[i])return;
+      $("overviewSearch").value=input.value.trim();state.selected=keyOf(results[i]);state.detailTab="turns";
+      dialog.close();renderOverview(true);
+      document.querySelector(".record.selected")?.scrollIntoView({block:"nearest"});
+    }
+    box.onclick=e=>{const b=e.target.closest("[data-hit]");if(b)go(Number(b.dataset.hit));};
+    input.oninput=render;
+    input.onkeydown=e=>{
+      if(e.isComposing)return;
+      if(e.key==="Enter"){e.preventDefault();go(index);}
+      if(["ArrowUp","ArrowDown"].includes(e.key)){
+        e.preventDefault();index=Math.min(results.length-1,Math.max(0,index+(e.key==="ArrowDown"?1:-1)));highlight();
+      }
+    };
+    $("searchAll").onclick=()=>{resetFilter();switchTab("overview");render();input.focus();};
+    $("closeSearch").onclick=()=>dialog.close();
+    dialog.onclick=e=>{if(e.target===dialog)dialog.close();};
+    dialog.showModal();render();input.focus();input.select();
+  }
+  function manageVoice(person){
+    const others=state.speakers.enrolled_speakers.filter(s=>s.name!==person.name);
+    modal("管理声纹 · "+person.name,`<label>操作<select id="voiceAction">
+      ${!person.is_self&&others.length?'<option value="merge">合并到已有档案</option>':""}
+      <option value="remove">删除声纹档案</option></select></label>
+      <div id="mergeChoices"><label>保留的档案<select id="mergeTarget">${options(others.map(x=>x.name))}</select></label>
+      <div class="checks"><label><input type="checkbox" id="mergeSamples">确认声音一致，同时合并样本</label></div>
+      <p>统一历史逐字稿中的发言标签。默认只保留目标档案的声纹，原话不变。</p></div>
+      <p id="removeHelp">停止使用这份声纹，并从姓名热词移除。历史逐字稿、原音和本机备份会保留。</p>
+      <div class="checks"><label><input required type="checkbox">我已确认要变更此档案</label></div>`,async()=>{
+        const merge=$("voiceAction").value==="merge";
+        await rpc("speakers.manage",{name:person.name,target:merge?$("mergeTarget").value:null,include_samples:merge&&$("mergeSamples").checked,version:person.version,confirmed:true});
+        await reloadAll(false);toast(merge?"已合并档案":"已删除声纹档案");
+      },"确认变更");
+    const update=()=>{const merge=$("voiceAction").value==="merge";show("mergeChoices",merge);show("removeHelp",!merge);};
+    $("voiceAction").onchange=update;update();
+  }
+  function assignVoice(a,turn=null){
+    const me=state.speakers.self_display_name;
+    const names=[me,...state.speakers.enrolled_speakers.filter(s=>!s.is_self).map(s=>s.name)];
+    const known=turn!==null;
+    modal(known?"纠正说话人":"确认说话人",`<p>${esc(a.placeholder)}　·　${esc(a.sample_wall_time)}<br>${esc(a.sample_text)}</p>
+      <label>这是谁<select id="who">${names.map((n,i)=>`<option value="${i}">${i?esc(n):"我 · "+esc(n)}</option>`).join("")}
+      <option value="new">其他人，输入姓名…</option></select></label>
+      <label id="newNameRow">姓名<input id="newPerson" maxlength="32" placeholder="输入新姓名"></label>
+      ${known?'<label>修改范围<select id="scope"><option value="one">仅这句发言</option><option value="all">本次会话中的同名发言</option></select></label>':
+      `<div class="checks"><label><input id="learn" type="checkbox" ${a.raw_audio_exists?"":"disabled"}><span id="learnText">用试听片段补充已有声纹</span></label>
+      <label id="consentRow"><input id="consent" type="checkbox">已征得本人同意保存声纹</label></div>`}
+      <small>${known?"只更新发言标签，保留现有声纹。":"默认只标注本次会话中该说话人的发言。补充声纹需至少 4 秒清晰人声。"}</small>`,
+      async()=>{
+        const value=$("who").value,isNew=value==="new",name=isNew?$("newPerson").value.trim():names[Number(value)];
+        if(!name)throw Error("请填写姓名");
+        const params={episode_filename:a.episode_filename,placeholder:a.placeholder,real_name:name};
+        if(!known&&$("learn").checked){
+          await rpc("speakers.enrollFromEpisode",{...params,confirmed_consent:$("consent").checked,mode:isNew?"new":"existing",preview:a.sample_offset_sec});
+          toast(isNew?"已登记新声纹":"已补充原档案的声纹");
+        }else{
+          if(known&&$("scope").value==="one")params.turn_index=turn;
+          await rpc("speakers.renameEpisodeOnly",params);toast("已更新发言姓名");
+        }
+        await reloadAll(false);
+      });
+    const update=()=>{
+      const v=$("who").value;show("newNameRow",v==="new");
+      if(!known){$("learnText").textContent=v==="new"?"登记为新声纹":"用试听片段补充已有声纹";
+        show("consentRow",v!=="0"&&$("learn").checked);}
+    };
+    $("who").onchange=()=>{if(!known){$("consent").checked=false;$("learn").checked=false;}update();};
+    if(known&&a.placeholder===me)$("who").value=names.length>1?"1":"new";
+    if(!known)$("learn").onchange=update;
+    update();
+  }
+  function editSchedule(){
+    const times=state.system.schedule.times;
+    modal("定时汇总转写",`<p>每天到点后检查胶囊和 Apple 本地录音，统一处理已保存的新内容。</p><div id="timesRows"></div>
+      <button type="button" class="btn text" id="newTime">＋ 添加时间</button>`,async()=>{
+        await schedule($("scheduleOn").checked,Array.from(document.querySelectorAll("#timesRows input"),x=>x.value));
+      });
+    const add=(value)=>{
+      const row=document.createElement("div");
+      row.className="flex timeRow";row.innerHTML=`<input aria-label="转写时间" type="time" required value="${esc(value)}"><button class="btn text" type="button">移除</button>`;
+      row.querySelector("button").onclick=()=>row.remove();$("timesRows").appendChild(row);
+    };
+    times.forEach(add);$("newTime").onclick=()=>add("");
+  }
+  async function schedule(enabled,times){
+    const res=await rpc("schedule.save",{enabled,times});
+    state.system.schedule=res.schedule;renderSchedule();toast(enabled?"定时转写已开启":"定时转写已关闭");
+  }
+  function renderSchedule(){
+    const s=state.system.schedule;
+    $("scheduleOn").checked=s.enabled;$("scheduleTimes").textContent=s.times.join("　·　");
+  }
+  function showOrganization(){
+    const a=state.organizer;
+    if(!a)return;
+    $("organizeOn").checked=a.enabled;$("knowledgeOn").checked=a.knowledge;$("appleOn").checked=a.apple;
+    $("aiModel").value=a.model;
+    $("organizerState").textContent=a.message;
+    $("flow").dataset.stage=a.active?(a.message.includes("写入")?"knowledge":"ai"):state.auto.transcribing?"text":state.auto.phase==="receiving"?"sync":"";
+    if(a.active&&!state.auto.transcribing)$("activity").textContent=a.message;
+  }
+  function bindExtras(){
+    $("dateButton").onclick=chooseDates;$("openSearch").onclick=searchSessions;
+    $("scheduleTimeButton").onclick=editSchedule;
+    $("scheduleOn").onchange=safe(async e=>{try{await schedule(e.target.checked,state.system.schedule.times);}finally{renderSchedule();}});
+    for(const [key,id] of Object.entries({enabled:"organizeOn",model:"aiModel",knowledge:"knowledgeOn",apple:"appleOn"})){
+      $(id).onchange=safe(async e=>{
+        try{state.organizer=await rpc("organizer.set",{[key]:key==="model"?e.target.value:e.target.checked});toast("已更新自动整理设置");}
+        finally{showOrganization();}
+      });
+    }
+  }
+
+  function bindLibrary(){
+    bindExtras();
+    document.querySelectorAll("[data-icon]").forEach(el=>el.innerHTML=icon(el.dataset.icon));
+    $("mainNav").onclick=e=>{
+      const b=e.target.closest(".nav-item");
+      if(b)switchTab(b.dataset.tab||"overview",b.dataset.cat||"");
+    };
+    $("deviceOptions").onclick=()=>switchTab("system");
+    $("manageVoices").onclick=()=>switchTab("speakers");
+    for(const id of ["autoSync","autoSyncMore","login"]){
+      $(id).onchange=safe(async e=>{
+        try{
+          state.auto=await rpc(id==="login"?"auto.login":"auto.set",{enabled:e.target.checked});
+          toast(id==="login"?(state.auto.login?"登录时将在后台启动":"已取消登录时启动"):state.auto.enabled?"已开启自动同步与转写":"已暂停自动同步");
+        }finally{renderDeviceSummary();}
+      });
+    }
+    document.addEventListener("keydown",e=>{
+      if((e.metaKey||e.ctrlKey)&&e.key==="f"&&!document.querySelector("dialog[open]")){
+        e.preventDefault();
+        if(state.activeTab!=="knowledge"&&state.activeTab!=="overview")switchTab("overview");
+        if(state.activeTab==="overview")searchSessions();else $("queryDocs").select();
+      }
+    });
+    $("readerMain").addEventListener("wheel",()=>state.manualScroll=Date.now()+6500,{passive:true});
+    for(const id of ["overviewSearch","period","fromDate","toDate","source","status"]) $(id).oninput=e=>{if(!e.isComposing)renderOverview();};
+    $("moreFilter").onclick=()=>{
+      const open=$("filterOptions").classList.toggle("hidden");
+      $("moreFilter").setAttribute("aria-expanded",String(!open));
+    };
+    $("resetFilter").onclick=resetFilter;
+    $("queryDocs").oninput=$("docKind").onchange=renderDocs;
+    $("people").onchange=safe(e=>{
+      const {person}=e.target.dataset;
+      return words(h=>h.person_groups[h.people[Number(person)]]=e.target.value);
+    });
+    $("addTerm").onsubmit=safe(async e=>{
+      e.preventDefault();
+      const group=$("termGroup").value;
+      const values=$("termText").value.split(/[,，、\n]/).map(v=>v.trim()).filter(Boolean);
+      if(!values.length)return;
+      await words(h=>{
+        for(const val of values.reverse()){
+          if(val.length>96)throw new Error("术语过长");
+          if(!h.terms.includes(val))h.terms.unshift(val);
+          h.term_groups[val]=group;
+        }
+      },state.group?group:"");
+      $("termText").value="";$("termGroup").value=group;
+    });
+    $("replForm").onsubmit=safe(async e=>{
+      e.preventDefault();
+      const a=$("wrong").value.trim(),b=$("right").value.trim();
+      if(!a||!b||a===b)throw new Error("请填写两个不同的词");
+      await words(h=>h.replacements[a]=b);
+      $("wrong").value=$("right").value="";
+    });
+    $("previewBtn").onclick=safe(async()=>{
+      const result=await rpc("hotwords.preview",{sample_text:$("sample").value});
+      $("preview").textContent=result.corrected;
+    });
+    document.body.addEventListener("click",safe(async e=>{
+      const b=e.target.closest("button");if(!b)return;
+      const d=b.dataset,x=state.currentEpisode;
+      if(d.record)await openSession(d.record);
+      if(d.doc){
+        if(state.activeTab!=="knowledge")$("docKind").value=$("queryDocs").value="";
+        state.doc=d.doc;switchTab("knowledge");
+      }
+      if(d.jump){
+        state.category="";state.selected=d.jump;state.detailTab="turns";resetFilter();switchTab("overview");
+        await openSession(d.jump);document.querySelector(".record.selected")?.scrollIntoView({block:"nearest"});
+      }
+      if(d.group!=null){state.group=["",...state.hotwords.groups][Number(d.group)];renderHotwords();}
+      if(d.term!=null)termForm(state.hotwords.terms[Number(d.term)]);
+      if(d.rule)await words(h=>delete h.replacements[d.rule]);
+      if(d.turn!=null)await playAt(x,x.turns[Number(d.turn)].offset_sec);
+      if(d.quote!=null){
+        const t=x.turns[Number(d.quote)];
+        editNote(x,`[${t.wall_time}] ${t.speaker}　${t.text}`);
+      }
+      if(d.fix!=null){
+        const t=x.turns[Number(d.fix)];
+        assignVoice({episode_filename:x.episode_filename,placeholder:t.speaker,sample_wall_time:t.wall_time,sample_text:t.text},Number(d.fix));
+      }
+    }));
+  }
+  async function reloadLibrary(data){
+    const a=data||await rpc("recordings.list");
+    state.recordings=a.items;state.docs=a.documents;
+    renderOverview(true);renderDocs();
+  }
+  async function reloadAll(notify){
+    try {
+      const data=await rpc("dashboard.bootstrap");
+      Object.assign(state,{device:data.device,auto:data.auto,organizer:data.organizer,speakers:data.speakers,hotwords:data.hotwords,system:data.system});
+      await reloadLibrary(data.recordings);
+      renderSystem();renderDeviceSummary();renderSpeakers();renderHotwords();
+      if(notify)toast("已刷新");
+    }catch(e){toast(e.message,"error");}
+  }
+  async function poll(){
+    if(!state.polling){
+      state.polling=true;
+      try{
+        const {auto,device,organizer}=await rpc("auto.get");
+        const changed=auto.change!==state.auto.change||state.organizer?.active!==organizer?.active;
+        state.organizer=organizer;
+        state.auto=auto;state.device=device;renderDeviceSummary();
+        if(changed){await reloadLibrary();if(!document.querySelector("#panel-speakers input:focus")){state.speakers=await rpc("speakers.list");renderSpeakers();}}
+      }catch(e){$("devMetaText").textContent="等待重新连接";}
+      finally{state.polling=false;}
+    }
+  }
+
+  function renderSpeakers() {
+    const sp = state.speakers || {};
+    const enrolled = sp.enrolled_speakers || [];
+    const anons = sp.anonymous_clusters || [];
+
+
+    document.getElementById("selfSpeakerName").textContent = sp.self_display_name || "我";
+
+    const tableWrap = document.getElementById("enrolledSpeakersWrap");
+    if (!enrolled.length) {
+      tableWrap.innerHTML = '<div class="empty-state">尚未录入熟人声纹。</div>';
+    } else {
+      const rows = enrolled
+        .map(
+          (s) => `
+          <tr>
+            <td>
+              <strong>${esc(s.name)}</strong>
+              ${s.is_self ? '<span class="badge badge-src-phone" style="margin-left:4px;">本人</span>' : ""}
+            </td>
+
+            <td>
+              <input type="text" class="input input-sm" value="${esc(s.tag)}" placeholder="角色备注" data-spk-tag-input="${esc(s.name)}" style="width:96px;" />
+            </td>
+            <td>
+              <input type="checkbox" ${s.vip_alert ? "checked" : ""} data-spk-vip-chk="${esc(s.name)}" />
+            </td>
+            <td>
+              <button class="btn btn-xs btn-ghost" data-save-spk-meta="${esc(s.name)}">保存</button><button class="btn btn-xs" data-manage-voice="${esc(s.name)}">管理</button>
+            </td>
+          </tr>
+        `
+        )
+        .join("");
+      tableWrap.innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>姓名</th>
+
+              <th>备注</th>
+              <th>重点</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+    }
+
+    const anonBox = document.getElementById("anonymousClustersList");
+    if (!anons.length) {
+      anonBox.innerHTML = '<div class="empty-state">没有待确认的声音。</div>';
+    } else {
+      anonBox.innerHTML = anons
+        .map(
+          (a, idx) => `
+          <div class="anon-card" data-anon-idx="${idx}">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <div>
+                <strong>${esc(a.placeholder)}</strong>
+                <span style="font-size:12px; color:var(--text-muted);"> · ${esc(a.date)} 《${esc(a.episode_title)}》</span>
+              </div>
+
+            </div>
+            <div class="anon-quote">“[${esc(a.sample_wall_time)}] ${esc(a.sample_text)}”</div>
+            <div class="anon-actions">
+              ${
+                a.raw_audio_exists
+                  ? `<button class="btn btn-xs btn-secondary" data-play-ep="${esc(a.episode_filename)}" data-play-off="${a.sample_offset_sec}" data-play-dur="${a.sample_duration_sec}" data-play-title="${esc(a.episode_title)} · ${esc(a.placeholder)}">▶ 试听原音 (${a.sample_duration_sec}s)</button>`
+                  : ""
+              }
+              <button class="btn btn-xs primary" data-iam="${idx}" title="仅标注本次会话，不修改声纹">这是我</button>
+              <button class="btn btn-xs" data-assign="${idx}">选择或新增人员</button>
+              <button class="btn btn-xs btn-ghost" data-anon-ignore="${idx}">忽略</button>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+    }
+  }
+
+  function renderSystem() {
+    const sys = state.system || {};
+    const d = state.device || {};
+    const models = sys.models || {};
+    const params = sys.parameters || {};
+    const storage = sys.storage || {};
+
+
+
+    renderDeviceSettings();
+    const ready=ok=>ok?"已就绪":"缺失";
+    $("systemModelsList").innerHTML=kv([
+      ["语音转写", (models.active_asr_model||"").split("/").pop()+" · "+ready(models.active_asr_ready_offline)],
+      ["人声检测","Silero VAD · "+ready(models.silero_vad?.exists)],
+      ["声纹识别","CAM++ · "+ready(models.campplus_speaker?.exists)]
+    ]);
+    $("systemStorageAndSchedule").innerHTML=kv([
+      ["已归档的原音",storage.archive_audio_mb+" MB"],
+      ["胶囊录音",storage.notepin_staging_mb+" MB"],
+      ["可用空间",storage.disk_free_gb+" GB"],
+
+    ]);
+    renderSchedule();showOrganization();
+    $("btnObsidianSync").disabled=!params.obsidian_sync_enabled;
+    const keepSel = document.getElementById("cfgKeepDays");
+    const keepVal = String(params.raw_audio_keep_days || "forever");
+    if (["forever", "90", "30"].indexOf(keepVal) === -1) {
+      const opt = document.createElement("option");
+      opt.value = keepVal;
+      opt.textContent = `保留 ${keepVal} 天`;
+      keepSel.appendChild(opt);
+    }
+    keepSel.value = keepVal;
+    document.getElementById("cfgVadThreshold").value = params.vad_threshold ?? 0.26;
+    document.getElementById("cfgSpkCosine").value = params.auto_fill_cosine_threshold ?? 0.64;
+    document.getElementById("cfgSpkMargin").value = params.auto_fill_margin_threshold ?? 0.03;
+    document.getElementById("cfgSelfSoft").value = params.self_soft_cosine_threshold ?? 0.56;
+    document.getElementById("cfgBreakSec").value = params.episode_break_silence_sec ?? 300;
+    document.getElementById("cfgOfflineCacheOnly").checked = !!params.calendar_offline_cache_only;
+    document.getElementById("cfgObsidianEnabled").checked = !!params.obsidian_sync_enabled;
+    document.getElementById("cfgAutoDeletePin").checked = !!params.notepin_auto_delete_from_device;
+
+  }
+  function startJobMonitor(jobId, initialText) {
+    state.activeJobId = jobId;
+    const banner = document.getElementById("jobBanner");
+    const msgEl = document.getElementById("jobMessage");
+    const fillEl = document.getElementById("jobBarFill");
+    banner.classList.remove("hidden");
+    msgEl.textContent = initialText || "正在执行后台任务…";
+    fillEl.style.width = "10%";
+
+    const timer = setInterval(async () => {
+      try {
+        const job = await rpc("jobs.get", { job_id: jobId });
+        msgEl.textContent = job.message || "正在处理…";
+        fillEl.style.width = Math.max(8, Math.min(100, Number(job.percent) || 15)) + "%";
+        if (job.status === "done") {
+          clearInterval(timer);
+          state.activeJobId = null;
+          setTimeout(() => banner.classList.add("hidden"), 1200);
+          toast(job.message || "任务已完成", "success");
+          await reloadAll(false);
+        } else if (job.status === "failed") {
+          clearInterval(timer);
+          state.activeJobId = null;
+          banner.classList.add("hidden");
+          toast("任务未完成：" + (job.error || "未知原因"), "error");
+          await reloadAll(false);
+        }
+      } catch (err) {
+        clearInterval(timer);
+        state.activeJobId = null;
+        banner.classList.add("hidden");
+      }
+    }, 1000);
+  }
+
+  window.__onNativeMicState = function (st) {
+    const wrap = document.getElementById("micMeterWrap");
+    const fill = document.getElementById("micMeterFill");
+    const timerTxt = document.getElementById("micTimerText");
+    const btnStart = document.getElementById("btnMicStart");
+    const btnStop = document.getElementById("btnMicStop");
+    const btnPrev = document.getElementById("btnMicPreview");
+    const btnCommit = document.getElementById("btnMicCommit");
+
+    if (st.error) {
+      wrap.classList.add("hidden");
+      btnStart.classList.remove("hidden");
+      btnStop.classList.add("hidden");
+      toast(st.error, "error");
+      return;
+    }
+
+    if (st.recording) {
+      wrap.classList.remove("hidden");
+      btnStart.classList.add("hidden");
+      btnStop.classList.remove("hidden");
+      fill.style.width = Math.round((st.level || 0) * 100) + "%";
+      timerTxt.textContent = `${(st.elapsed_sec || 0).toFixed(1)} / ${(st.target_sec || 10).toFixed(0)} 秒`;
+    } else if (st.finished && st.filename) {
+      wrap.classList.add("hidden");
+      btnStart.classList.remove("hidden");
+      btnStop.classList.add("hidden");
+      state.lastMicFilename = st.filename;
+      btnPrev.disabled = false;
+      btnCommit.disabled = false;
+      toast("录制完成，可以试听或保存。", "success");
+    }
+  };
+
+  async function handleConnectNotePin() {
+    toast("正在通过低功耗蓝牙连接 NotePin S…");
+    try {
+      const res = await rpc("device.connect");
+      if (!res.connected) {
+        toast(res.error || "未能连上 NotePin S", "error");
+      } else {
+        state.device = Object.assign({}, state.device, res);
+        renderDeviceSummary();
+        renderSystem();
+        toast(`已连接 ${res.device_name || "NotePin S"}（电量 ${res.battery ?? "-"}%）`, "success");
+      }
+    } catch (err) {
+      toast("蓝牙连接异常：" + err.message, "error");
+    }
+  }
+
+  async function handleSyncNotePin(mode) {
+    if (state.activeJobId) {
+      toast("当前已有后台任务正在执行，请稍候", "error");
+      return;
+    }
+    try {
+      const res = await rpc("device.syncStart", { mode: mode || "ble" });
+      startJobMonitor(
+        res.job_id,
+        mode === "wifi_manual" ? "正在通过手动热点快传 NotePin S 录音…" : "正在通过蓝牙同步 NotePin S 新录音…"
+      );
+    } catch (err) {
+      toast("启动胶囊同步失败：" + err.message, "error");
+    }
+  }
+
+  async function handleStartBatch() {
+    if (state.activeJobId) {
+      toast("当前已有后台任务正在执行，请稍候", "error");
+      return;
+    }
+    try {
+      const res = await rpc("batch.start", { latest_only: false });
+      startJobMonitor(res.job_id, "正在本机转写录音…");
+    } catch (err) {
+      toast("启动离线转写失败：" + err.message, "error");
+    }
+  }
+
+  function bindEvents() {
+    bindLibrary();
+    // Global & Sidebar actions
+    document.getElementById("btnRefreshAll").addEventListener("click", () => reloadAll(true));
+    document.getElementById("btnRunBatch").addEventListener("click", handleStartBatch);
+    document.getElementById("btnObsidianSync").addEventListener("click", async () => {
+      try {
+        const r = await rpc("obsidian.syncNow");
+        if(r.status!=="ok")throw new Error("请检查笔记目录及同步设置");
+        toast(r.conflicts?.length?"已保留原文，请到待合并目录查看新稿":"文字同步完成","success");
+        await reloadAll(false);
+      } catch (err) {
+        toast("Obsidian 同步失败：" + err.message, "error");
+      }
+    });
+
+    document.getElementById("btnSidebarConnect").addEventListener("click", handleConnectNotePin);
+    document.getElementById("btnSidebarSync").addEventListener("click", () => handleSyncNotePin("ble"));
+
+    // Delegated clicks across workspace
+    document.body.addEventListener("click", async (e) => {
+      const playBtn = e.target.closest("[data-play-ep]");
+      if (playBtn) {
+        const epFn = playBtn.dataset.playEp;
+        const off = Number(playBtn.dataset.playOff) || 0;
+        const dur = Number(playBtn.dataset.playDur) || 0;
+        const title = playBtn.dataset.playTitle || epFn;
+        document.getElementById("abEpisodeTitle").textContent = title;
+        document.getElementById("audioPlayerBar").classList.remove("hidden");
+        try {
+          await postNative({
+            kind: "audio",
+            action: "play",
+            episodeFilename: epFn,
+            rawAudioRel: playBtn.dataset.raw || "",
+            offsetSec: off,
+            durationSec: dur,
+          });
+        } catch (err) {
+          toast("播放原音失败：" + err.message, "error");
+        }
+        return;
+      }
+
+      if (e.target.closest("[data-trigger-batch]")) {
+        handleStartBatch();
+        return;
+      }
+
+      const revBtn = e.target.closest("[data-reveal-rel]");
+      if (revBtn) {
+        postNative({ kind: "revealInFinder", relPath: revBtn.dataset.revealRel });
+        return;
+      }
+
+      // Enrolled speaker meta save
+      const spkMetaBtn = e.target.closest("[data-save-spk-meta]");
+      if (spkMetaBtn) {
+        const nm = spkMetaBtn.dataset.saveSpkMeta;
+        const tagInput = document.querySelector(`[data-spk-tag-input="${CSS.escape(nm)}"]`);
+        const vipChk = document.querySelector(`[data-spk-vip-chk="${CSS.escape(nm)}"]`);
+        try {
+          await rpc("speakers.updateMeta", {
+            name: nm,
+            tag: tagInput ? tagInput.value : "",
+            vip_alert: vipChk ? vipChk.checked : false,
+          });
+          toast(`已保存「${nm}」的声纹档案设置`, "success");
+          await reloadAll(false);
+        } catch (err) {
+          toast("保存失败：" + err.message, "error");
+        }
+        return;
+      }
+
+      const voice=e.target.closest("[data-manage-voice],[data-iam],[data-assign]");
+      if(voice){
+        const {manageVoice:name,iam,assign}=voice.dataset;
+        if(name)return manageVoice(state.speakers.enrolled_speakers.find(s=>s.name===name));
+        const a=state.speakers.anonymous_clusters[Number(iam??assign)];
+        if(iam==null)return assignVoice(a);
+        voice.disabled=true;
+        try{
+          await rpc("speakers.renameEpisodeOnly",{episode_filename:a.episode_filename,placeholder:a.placeholder,real_name:state.speakers.self_display_name});
+          toast("已标为本人，原声纹不变");await reloadAll(false);
+        }catch(err){toast(err.message,"error");}finally{voice.disabled=false;}
+        return;
+      }
+      const ignAnon = e.target.closest("[data-anon-ignore]");
+      if (ignAnon) {
+        const idx = Number(ignAnon.dataset.anonIgnore);
+        const item = state.speakers.anonymous_clusters[idx];
+        try {
+          await rpc("speakers.ignoreAnonymous", {
+            episode_filename: item.episode_filename,
+            placeholder: item.placeholder,
+          });
+          toast(`已忽略 ${item.placeholder}（不写入声纹库）`, "success");
+          await reloadAll(false);
+        } catch (err) {
+          toast("忽略失败：" + err.message, "error");
+        }
+        return;
+      }
+
+    });
+    // Audio player bar controls
+    document.getElementById("btnAudioToggle").addEventListener("click", () => {
+      postNative({ kind: "audio", action: "togglePause" });
+    });
+    document.getElementById("btnAudioBack5").addEventListener("click", () => {
+      postNative({ kind: "audio", action: "seekRelative", deltaSec: -5.0 });
+    });
+    document.getElementById("btnAudioFwd10").addEventListener("click", () => {
+      postNative({ kind: "audio", action: "seekRelative", deltaSec: 10.0 });
+    });
+    document.getElementById("btnAudioStop").addEventListener("click", () => {
+      postNative({ kind: "audio", action: "stop" });
+      document.getElementById("audioPlayerBar").classList.add("hidden");
+    });
+
+    // Self microphone recording & enrollment
+    document.getElementById("btnMicStart").addEventListener("click", () => {
+      postNative({ kind: "mic", action: "start", durationSec: 10.0 });
+    });
+    document.getElementById("btnMicStop").addEventListener("click", () => {
+      postNative({ kind: "mic", action: "stop" });
+    });
+    document.getElementById("btnMicPreview").addEventListener("click", async () => {
+      if (!state.lastMicFilename) return;
+      document.getElementById("abEpisodeTitle").textContent = "本人 10 秒麦克风声纹样本试听";
+      document.getElementById("audioPlayerBar").classList.remove("hidden");
+      try {
+        await postNative({
+          kind: "audio",
+          action: "play",
+          enrollFilename: state.lastMicFilename,
+          offsetSec: 0,
+        });
+      } catch (err) {
+        toast("试听失败：" + err.message, "error");
+      }
+    });
+    document.getElementById("btnMicCommit").addEventListener("click", async () => {
+      if (!state.lastMicFilename) return;
+      const btn = document.getElementById("btnMicCommit");
+      btn.disabled = true;
+      try {
+        const res = await rpc("speakers.enrollSelf", { enroll_filename: state.lastMicFilename });
+        toast(
+          `本人声纹录入成功！有效语音 ${res.speech_seconds_used}s`,
+          "success"
+        );
+        await reloadAll(false);
+      } catch (err) {
+        toast("声纹校验未通过：" + err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // System & NotePin controls
+    document.getElementById("btnSysConnect").addEventListener("click", handleConnectNotePin);
+    document.getElementById("btnSysBleSync").addEventListener("click", () => handleSyncNotePin("ble"));
+    document.getElementById("btnSysWifiSync").addEventListener("click", () => handleSyncNotePin("wifi_manual"));
+    document.getElementById("btnSysDisconnect").addEventListener("click", async () => {
+      try {
+        await rpc("device.disconnect");
+        state.device.connected = false;state.auto.enabled=false;
+        renderDeviceSummary();
+        renderSystem();
+        toast("已断开 NotePin S 蓝牙连接", "success");
+      } catch (err) {
+        toast("断开失败：" + err.message, "error");
+      }
+    });
+    document.getElementById("btnToggleFindMy").addEventListener("click", async () => {
+      const target = !(state.device.find_my_enabled === true);
+      try {
+        const res = await rpc("device.setFindMy", { enabled: target });
+        state.device.find_my_enabled = res.find_my_enabled;
+        renderSystem();
+        toast(
+          `已向胶囊发送 Find My 指令，设备回读状态：${res.find_my_enabled ? "已开启" : "未开启"}`,
+          "success"
+        );
+      } catch (err) {
+        toast("设置 Find My 失败：" + err.message, "error");
+      }
+    });
+    document.getElementById("btnMigrateOpenPin").addEventListener("click", async () => {
+      try {
+        const res = await rpc("device.migrateOpenPin");
+        toast(
+          `离线配对迁移完成：已导入 ${res.migrated_devices_count} 台胶囊（尾号 ${(res.migrated_serial_tails || []).join(", ") || "-"}）`,
+          "success"
+        );
+        await reloadAll(false);
+      } catch (err) {
+        toast("迁移失败：" + err.message, "error");
+      }
+    });
+    document.getElementById("btnExportPairing").addEventListener("click", async () => {
+      try {
+        const res = await postNative({ kind: "fileDialog", mode: "exportPairing" });
+        if (!res.cancelled) toast(`已导出离线配对备份文件 (${res.path})`, "success");
+      } catch (err) {
+        toast("导出失败：" + err.message, "error");
+      }
+    });
+    document.getElementById("btnImportPairing").addEventListener("click", async () => {
+      try {
+        const res = await postNative({ kind: "fileDialog", mode: "importPairing" });
+        if (!res.cancelled) {
+          toast(`已导入 ${res.imported_count} 台胶囊配对凭据`, "success");
+          await reloadAll(false);
+        }
+      } catch (err) {
+        toast("导入失败：" + err.message, "error");
+      }
+    });
+
+    document.getElementById("btnSaveSystemSettings").addEventListener("click", async () => {
+      try {
+        const keepVal = document.getElementById("cfgKeepDays").value;
+        const patch = {
+          raw_audio_keep_days: keepVal === "forever" ? "forever" : Number(keepVal),
+          vad_threshold: Number(document.getElementById("cfgVadThreshold").value),
+          auto_fill_cosine_threshold: Number(document.getElementById("cfgSpkCosine").value),
+          auto_fill_margin_threshold: Number(document.getElementById("cfgSpkMargin").value),
+          self_soft_cosine_threshold: Number(document.getElementById("cfgSelfSoft").value),
+          episode_break_silence_sec: Number(document.getElementById("cfgBreakSec").value),
+          calendar_offline_cache_only: document.getElementById("cfgOfflineCacheOnly").checked,
+          obsidian_sync_enabled: document.getElementById("cfgObsidianEnabled").checked,
+          notepin_auto_delete_from_device: document.getElementById("cfgAutoDeletePin").checked,
+        };
+        const res = await rpc("settings.patch", patch);
+        state.system = res.system;
+        renderSystem();
+        renderOverview();
+        toast("系统参数与原音保留策略已保存", "success");
+      } catch (err) {
+        toast("保存参数失败：" + err.message, "error");
+      }
+    });
+
+
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    bindEvents();
+    reloadAll(false).then(()=>setInterval(poll,4000));
+  });
+})();

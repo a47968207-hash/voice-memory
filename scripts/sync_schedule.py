@@ -4,8 +4,7 @@
 
 设计目标：
 1. 在线环境：按 config/settings.json 的 `calendar_matching.provider_commands`（或环境变量 `CALENDAR_PROVIDER_CMD`）
-   调用外部日历/办公日程 CLI 拉取指定日期日程，按天缓存进 config/schedule_cache/YYYY-MM-DD.json，
-   并将小型会议（<=12 人）参会人真名自动补充进 config/hotwords.json。
+   调用外部日历/办公日程 CLI 拉取指定日期日程，按天缓存进 config/schedule_cache/YYYY-MM-DD.json。
 2. 离线环境（如晚间在家断内网跑批处理）：不报错崩溃，自动读取白天缓存好的当日日程；
    若当日无缓存，返回 offline_no_cache 标记，待下次连网自动回填会议标题。
 3. 支持 --inject-json 手动注入标准日程 JSON（方便无外部日历 CLI 时直接对接系统快捷指令或本地测试）。
@@ -160,37 +159,6 @@ def _normalize_events(raw_items: List[Dict[str, Any]], fallback_date: str) -> Li
     return events
 
 
-def _update_hotwords_from_events(events: List[Dict[str, Any]]) -> None:
-    if not HOTWORDS_PATH.exists():
-        return
-    try:
-        data = json.loads(HOTWORDS_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return
-    people = list(data.get("people") or [])
-    people_set = set(people)
-    changed = False
-    for ev in events:
-        title = str(ev.get("title") or "")
-        parts = ev.get("participants") or []
-        # 外部大课/实操培训及超过 12 人的大型宣讲会不把讲师或大名单自动写入全局熟人热词
-        if len(parts) > 12 or re.search(
-            r"(学堂|大课|讲座|分享会|专题课|公开课|播客|沙龙|训练营|赋能|宣讲|实操|操作指南|工作坊|Workshop|培训实操|上手教程|操作培训|系统培训)",
-            title,
-            re.I,
-        ):
-            continue
-        for p in parts:
-            if 2 <= len(p) <= 6 and not p.isascii() and p not in people_set:
-                people.append(p)
-                people_set.add(p)
-                changed = True
-    if changed:
-        data["people"] = people
-        data["updated_at"] = dt.datetime.now(SH_TZ).isoformat(timespec="seconds")
-        HOTWORDS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
 def _load_provider_commands() -> List[str]:
     cmds: List[str] = []
     env_cmd = os.environ.get("CALENDAR_PROVIDER_CMD", "").strip()
@@ -271,21 +239,47 @@ def _try_fetch_calendar_for_date(date_str: str) -> Optional[List[Dict[str, Any]]
     return None
 
 
+def _is_offline_cache_only() -> bool:
+    if os.environ.get("VOICE_MEMORY_ALLOW_LIVE_SCHEDULE", "").strip() == "1":
+        return False
+    settings_p = VAULT_ROOT / "config" / "settings.json"
+    if settings_p.exists():
+        try:
+            cfg = json.loads(settings_p.read_text(encoding="utf-8"))
+            cal = cfg.get("calendar_matching") or {}
+            if "offline_cache_only" in cal:
+                return bool(cal["offline_cache_only"])
+        except Exception:
+            pass
+    return False
+
+
 def get_schedule_for_date(
     date_str: str,
     force_refresh: bool = False,
     prefer_cache_only: bool = False,
+    cache_only: Optional[bool] = None,
 ) -> Dict[str, Any]:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = CACHE_DIR / f"{date_str}.json"
+    strict_local = _is_offline_cache_only() if cache_only is None else bool(cache_only)
 
-    if prefer_cache_only and not force_refresh and cache_file.exists():
-        try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cached["status"] = "cached_fast_hit"
-            return cached
-        except Exception:
-            pass
+    if (strict_local or prefer_cache_only) and not force_refresh:
+        if cache_file.exists():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and isinstance(cached.get("events"), list):
+                    cached["status"] = "cached_fast_hit"
+                    return cached
+            except Exception:
+                pass
+        if strict_local or prefer_cache_only:
+            return {
+                "date": date_str,
+                "synced_at": None,
+                "status": "offline_no_cache",
+                "events": [],
+            }
 
     live_events = _try_fetch_calendar_for_date(date_str)
     if live_events is not None:
@@ -307,7 +301,6 @@ def get_schedule_for_date(
             "events": merged,
         }
         cache_file.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        _update_hotwords_from_events(merged)
         return record
 
     if cache_file.exists():
@@ -360,7 +353,6 @@ def inject_manual_event(event_obj: Dict[str, Any]) -> Dict[str, Any]:
         "events": merged,
     }
     cache_file.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    _update_hotwords_from_events(merged)
     return record
 
 

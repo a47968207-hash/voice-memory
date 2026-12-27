@@ -5,7 +5,8 @@
     "model": "mlx-community/Qwen3-ASR-1.7B-8bit",
     "language": "Chinese",
     "max_tokens": 2048,
-    "upgrade_options_comment": "首次运行会自动从 HuggingFace 缓存 MLX 8bit 权重；8GB 内存老款 M1 也可改为 Qwen3-ASR-0.6B-8bit"
+    "offline_only": true,
+    "upgrade_options_comment": "先运行 scripts/setup_models.sh 缓存本地 MLX 8bit 权重，日常运行全程离线零联网；8GB 内存老款 M1 可改为 Qwen3-ASR-0.6B-8bit"
   },
   "vad_and_slicing": {
     "vad_threshold": 0.26,
@@ -39,6 +40,7 @@
     "tier4_physical_delete_enabled": false
   },
   "calendar_matching": {
+    "offline_cache_only": true,
     "min_overlap_minutes": 3.0,
     "min_overlap_ratio": 0.25,
     "early_start_grace_minutes": 10.0,
@@ -46,7 +48,13 @@
     "provider_commands": []
   },
   "retention": {
-    "raw_audio_keep_days": 30
+    "raw_audio_keep_days": "forever"
+  },
+  "notepin_driver": {
+    "enabled": true,
+    "app_support_dir": "~/Library/Application Support/Voice Memory/notepin",
+    "auto_delete_from_device": false,
+    "wifi_fast_transfer": "manual_only"
   },
   "apple_voice_memos": {
     "enabled": true,

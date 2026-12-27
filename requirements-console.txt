@@ -1,0 +1,3 @@
+-r requirements-notepin.txt
+websockets>=13.0
+pyobjc-framework-CoreWLAN>=10.0; sys_platform == "darwin"
