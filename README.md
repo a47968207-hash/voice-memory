@@ -1,133 +1,71 @@
-# voice-memory：把 iPhone 变成你的 Obsidian 个人语音记忆库
+# voice-memory
 
-> **路上想到一个问题，随口说几句话；开完一场讨论，锁屏收起手机。回到 Mac 前，你的 Obsidian 里已经自动生成了完整的逐字稿、说话人姓名和真实时间记录。**
->
-> **三个月后去面试、做分享或复盘决策，你不仅能看到当时的结论，还能完整找回“当初是怎么一步步推导出这个判断的”，并随时切出那 25 秒原话回听。**
->
-> Apple Silicon Mac（M1～M5）纯本地 AI 转写与中文声纹识别 —— **无需购买专用录音卡，无需支付任何云端转写订阅费**（同时也支持可选接入领口 `Plaud NotePin S` 本机蓝牙离线直连）。
+把 iPhone 和 Apple Watch 的语音备忘录整理成可搜索的 Obsidian 笔记。在 Apple 芯片 Mac 上转写中文，按时间查找原话，再从本机录音截取片段回听。
 
-![voice-memory 在 Obsidian 中的实际产出效果预览](assets/obsidian-preview.svg)
+[English](README_EN.md) · [录音方案比较](https://github.com/a47968207-hash/idea-landscape/blob/main/examples/04-iphone-obsidian/pm-brief.md) · [测试](https://github.com/a47968207-hash/voice-memory/actions/workflows/tests.yml)
 
----
+**想法是怎样记下来的？** 下图是一次真实运行。程序将 17.7 秒合成普通话转成文字，截取 6 秒原音，再次同步后保留了手写批注。演示缩短了等待时间。
 
-## 🚀 3 分钟极速上手（Quick Start）
+![用合成语音转写、回听和验证批注保留](assets/demo.gif)
 
-**环境要求**：一台 Apple Silicon Mac（M1～M5，macOS 14+）、已安装 `ffmpeg`（`brew install ffmpeg`），iPhone 与 Mac 登录同一 Apple ID 开启「语音备忘录」iCloud 同步。
+## 先用一段测试录音
+
+需要 Apple 芯片 Mac、macOS 14 或更新版本、Python 3.12、FFmpeg 和系统普通话语音 Tingting。首次运行会联网下载依赖和模型，请预留数 GB 空间。已安装 Homebrew 的用户可运行下列命令。
 
 ```bash
-# 1. 克隆仓库并一键下载本地离线语音模型（自动初始化 .venv 与本地私有配置）
+brew install python@3.12 ffmpeg
 git clone https://github.com/a47968207-hash/voice-memory.git
 cd voice-memory
+python3.12 -m venv .venv
 bash scripts/setup_models.sh
+.venv/bin/python scripts/demo.py
+```
 
-# 2. 先在手机或 Mac「语音备忘录」随口录一段 15 秒测试独白，一键登记为你的本人声纹
+演示用 macOS 合成语音，在临时目录完成转写和同步。退出时删除测试数据。无需打开个人录音目录或指定真实的 Obsidian 仓库。
+
+## 用自己的录音生成笔记
+
+1. 在 iPhone 和 Mac 上为同一 Apple 账户开启[语音备忘录同步](https://support.apple.com/zh-cn/guide/voice-memos/vma6cc4d0571/mac)。录一段约 15 秒的个人独白，在 Mac 上确认它是最近更新的录音。如果不确定，导出文件后使用 `bash scripts/enroll_me.sh file "/路径/独白.m4a"` 代替下面的第一条命令。
+2. 在 `config/settings.json` 中检查录音来源。默认检查语音备忘录和 OpenPin。仅需手机录音时将 `openpin.enabled` 设为 `false`。要写入 Obsidian，把 `obsidian_sync.enabled` 改成 `true`，将 `voice_inbox_dir` 指向仓库中的专用目录，例如 `~/Documents/MyVault/voice-inbox`。上级目录须已存在，笔记目录与本项目目录不能相互包含。
+3. 登记自己的声音，然后处理最近一条录音。
+
+```bash
 bash scripts/enroll_me.sh latest-memo
-
-# 3. 立即运行首次转写（默认自动接管最近 24 小时内的新录音，刚录的测试语音当场出稿！）
-.venv/bin/python scripts/run_batch.py
+.venv/bin/python scripts/run_batch.py --latest
 ```
 
-跑完即可在 `ramblings/` 目录下看到按天汇总的完整思考逐字稿（在 `config/settings.json` 中填入你的 Obsidian 目录路径后，将自动增量同步至手机 / iPad / Mac 全端 Obsidian；执行 `bash scripts/install_schedule.sh install` 即可开启每天 `13:00` 与 `20:30` 自动无人值守运行）。
+第一次默认检查最近 24 小时。先在项目的 `episodes/` 查看逐字稿，再到 Obsidian 的 `voice-inbox/ramblings/` 找当天的想法。会议草稿在 `meetings/`。自动同步的内容包括每日笔记、会议草稿和索引。原音和分段逐字稿留在 Mac 上。
 
-*(提示：若首次读取系统语音备忘录提示权限不足，请在 macOS「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选你使用的终端，并将 Mac「语音备忘录」App 打开最小化挂在后台以保持即时 iCloud 同步。)*
+**确认结果后再启用定时任务。** 运行 `bash scripts/install_schedule.sh install`，Mac 每天 13:00 和 20:30 处理新录音。运行 `bash scripts/install_schedule.sh uninstall` 可关闭。手机查看笔记还需自行配置 Obsidian 仓库同步。
 
----
+## 如何保留批注和原音
 
-## 💡 产品价值：为什么需要“语音记忆库”，而不是又一个“AI 三行总结”？
+- **在 Obsidian 里补充内容。** 目标笔记经过编辑后，程序保留原文。如果当天又有新录音，更新稿会出现在 `待合并/`。核对后把需要的段落复制到笔记中。保留批注的笔记后续仍由你合并。项目目录中的文件会重新生成。
+- **按时间回听。** 将下面命令中的路径和时间替换成实际值。默认从指定时间前 5 秒开始，片段保存到 `clips/`。
+- **独立备份重要原音。** 默认保留期是 30 天。处理已完成且满足清理条件的本地归档会被删除，待确认的录音会保留。程序不删除 Apple 语音备忘录中的源文件。
 
-### 1. 时代背景：AI 让历史过程数据的“可用性”发生了质变
-在传统软件时代，非结构化的历史录音、日常讨论和零散碎碎念基本等于“死数据”——就算录了几百小时也没人有精力回头翻阅，根本挖不出东西。
-
-但进入 AI 时代后，**过往数据的可用性与可挖掘深度大幅提升**。以今年的一线实战为例，我们已经能够承接并落地“从以往沉淀的散乱历史数据中挖掘决策脉络、隐性业务经验与办事流程”的项目。伴随模型能力持续增强，**从现在起用零月费、低打扰的方式把日常关键讨论与思考过程记录下来，是未来持续产生复利的高价值个人资产。**
-
-### 2. 核心差异：对抗传统 AI 总结“砍光中间推导、只留干瘪结论”的通病
-
-> **普通的 AI 总结，最喜欢把你精彩的中间推导全砍光，只留下一句干巴巴的结论！如果你的知识库里也只存那句最终结论，三个月后你去面试、做分享或跨部门说服别人时打开笔记一看，中间的论述照样是空的，你还是讲不长、说不透。**
->
-> 我们保留原录音与完整逐段原话，不是为了做快餐摘要，而是因为：**我们不仅要知道结论，更要知道结论是怎么一步步推出来的。只有掌握了分析的过程和原理，下次外部环境变化时，才能判断当初的结论是否依然成立。**
-
-**作者做这个项目的亲身痛点（“大脑过度压缩”导致的表达吃亏）**：
-作为一名一线企业级 AI 产品经理，我习惯从问题直接跳到答案。很多关于 AI 落地的判断我早在 **7 月份** 就想通了，但当时讲出来周围人很难理解；直到 **12 月份** 大家踩完一圈坑，看法才慢慢变得和我一致。而在内部分享或交流时，明明我的实战认知更深，开口却常常 **20 秒甩出结论就冷场没词**。
-
-复盘自己的录音后我才发现：**一个人把“中间推导楼梯”完整、不跳步说出来的时刻，往往就是第一次冒出念头、在路上边走边自言自语碎碎念的那几分钟**；等在脑子里想过五六遍之后，大脑觉得中间步骤“不过如此”，就会自动把中间推理删掉，只留下一句结论。用 `voice-memory` 把初次碎碎念的完整推演链冻存下来（收件箱顶部的三行卡只做快速定位路标，绝不替代下方完整原话），正好补上了这块短板。（详见 **[《为什么非要掌握原录音与推导全过程：作者案例深读》](docs/WHY-RECORD-PROCESS-NOT-SUMMARY.md)**）
-
-#### 真实案例对照：从下班路上碎碎念里留住的 2 个产品判断
-
-| 思考主题 | ❌ 大脑压缩后 / 普通 AI 总结只剩的一句结论 | ✅ 初次碎碎念录音留住的「完整推导过程与实例」 |
-| :--- | :--- | :--- |
-| **案例 1：为什么“把分析留给 AI、把判断留给人”站不住脚？** | *“AI 也能做判断，只是人没把上下文喂明白。”*（听着像空喊反调，很难说服人） | **① 原理拆解**：分析与判断本是一体两面，分析的目的就是为了判断，人“拍脑袋”也是二三十个维度瞬间权衡的结果 → **② 真卡点（业务隐性知识未显性化）**：拿复杂调价审批举例，资金紧张期和市场回暖期各维度权重不同，写死代码规则必挂，真正卡在业务负责人脑子里*“尾盘剩两套可让步、主力盘不破价”*的潜规则没写进 Context → **③ 亲身实证**：写长文书稿时把几十条认可与反感的模糊语气尺度持续喂进 Context 规范库后，只给粗糙观点 AI 也能做出准确取舍。 |
-| **案例 2：模型越强，约束退弱一层，但数据渴求暴增一层** | *“别搞微调和复杂死工作流了，模型一升级全白干，该去攒底层数据。”*（像抱怨，缺推导支撑） | **① 技术折旧账**：去年花几个月调提示词或搭几十节点死工作流，新模型一发布就成了限制发挥的累赘 → **② 补全下半句**：模型每强一层，人为流程约束确实退弱一层，但它能消费的非结构化与多模态数据维度就多出一层，对一手数据的渴求反而暴增一层 → **③ 场景反差**：图文营销和 SEO 能快速见效，复杂当面销售却很难替代，因为高价值成交依赖察言观色（客户同一句话语气是犹豫还是生气）——现在不留存原音与过程痕迹，等模型能读懂时反而无料可喂。 |
-
----
-
-## 📱 收音方案怎么选：单用手机就够，什么情况加领口胶囊？
-
-我们在实测过贴手机背面的磁吸录音卡、走厂商私有云的穿戴胶囊和纯手机录音后，给出了最务实的双路径支持（详细容量测试与优劣对比见 **[《录音设备四阶实战演进与利弊账单》](docs/WHY-PHONE-OVER-HARDWARE.md)**）：
-
-| 方案选型 | 适合什么场景与人群 | 实测优势（利） | 客观局限与应对（弊） |
-| :--- | :--- | :--- | :--- |
-| **方案 A：只用 iPhone / Apple Watch 语音备忘录**<br />*（默认开箱即用，`¥0` 硬件投入）* | **85% 用户的首选**：会议室开会、工位讨论、桌面或手持口述复盘 | • **几乎零忘带率**（配侧边 Action Button 长按 1 秒盲开）<br />• 桌面三麦收多人讨论清晰<br />• 默认压缩格式 **1 小时仅约 `30 MB`**（切勿开无损 ALAC） | • 录音期间接打电话或外放音视频会暂停录音<br />• **冬季把手机揣进厚裤兜/大衣兜在马路边走边低声说话时，布料遮挡加风噪会导致收音发闷** |
-| **方案 B：桌面 iPhone + 领口 NotePin S 本地直连**<br />*（重度路上碎碎念玩家互补方案）* | 已有 NotePin / NotePin S，喜欢**双手插兜在上下班路上边走边思考**的人 | • 领口距嘴 15cm，清晰录下路上碎碎念且不惧手机来电打断<br />• 用开源公证客户端 **[OpenPin](https://github.com/Obednal97/OpenPin)** 一次配对后蓝牙/热点直传 Mac 本地解密（1 小时仅 `~16 MB`），**绕开手机 App 慢速上云、无订阅费、无网页登录过期**<br />• 两台设备同场同时开录会自动识别去重，不产双份重复纪要 | • 需额外购置硬件并记得夹上衣领与充电<br />• 首次配对 OpenPin 需在网页端复制一次凭证写入本机钥匙串，并退出手机端官方 App 防止抢占蓝牙（双麦各录 10 秒声纹后跨设备认人同样稳定） |
-
----
-
-## 🛠️ 日常高频功能与命令速查
-
-| 你想解决的日常场景 | 执行命令 | 实际效果 |
-| :--- | :--- | :--- |
-| **刚开完会，想在 1～2 分钟内立刻看重点与各方原话** | `.venv/bin/python scripts/run_batch.py --latest` | 跨手机与胶囊仅抓取最新 1 条录音极速转写认人，立即可交给本地 Agent 复盘决议与干系人诉求 |
-| **对某句数字、承诺或语气有疑问，想回听当时真声** | `.venv/bin/python scripts/clip_audio.py episodes/<切片.md> 14:35:15` | 按墙上钟点 `0.2 秒` 从归档音频切出前后 25 秒 `.m4a` 原音片段 |
-| **录入常合作同事声纹 / 给关键拍板人加重点高亮** | `bash scripts/enroll_me.sh file <音频> "同事名"`<br />`.venv/bin/python scripts/speaker_cli.py tag "姓名" --tag "角色" --vip` | 认出后自动在逐字稿填真名；重点人物出席时在总索引、标题与发言行三处自动高亮 |
-| **双端用户补充录入一段领口胶囊本人声纹** | `bash scripts/enroll_me.sh latest-openpin` | 消除手机麦与领口微型麦的频响差异，大幅提升户外走动时的本人识别率 |
-| **回溯导入某天起的历史语音备忘录或胶囊录音** | `.venv/bin/python scripts/sync_voice_memos.py --sync --since 2026-12-20` | 按指定起始日期安全补拉历史录音（同样支持 `sync_openpin.py`） |
-| **开启多端 Obsidian 收件箱自动同步** | 编辑 `config/settings.json` 中 `obsidian_sync.enabled = true` 并填路径 | 每次批处理仅在文本有变化时增量镜像 `ramblings/` 与 `meetings/`，手机打开 Obsidian 即看 |
-
----
-
-## 🏗️ 技术架构与本地模型底座（给开发者与技术读者）
-
-系统定位为运行在 Apple Silicon 上的**本地零云端 Token 前置语音处理层**。平时后台常驻内存为 **`0 MB`**（由 macOS `launchd` 定时唤醒跑批后即刻退出，笔记本合盖休眠错过的任务会在掀盖时自动补跑）。完整逐项参数与踩坑复盘见 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
-
-```mermaid
-flowchart TD
-    A1["1A. 桌面手机端｜iPhone / Watch 语音备忘录 -> iCloud -> sync_voice_memos.py"] --> IN["Mac inbox/（APFS cp -c 零额外占盘克隆 + 跨源同场重叠防重）"]
-    A2["1B. 领口胶囊端（可选）｜NotePin S -> 本机 OpenPin 蓝牙/热点离线解密 .ogg -> sync_openpin.py"] --> IN
-    IN --> B["2. 本地离线处理引擎（13:00 & 20:30 launchd 定时 / --latest 即时唤醒）"]
-    B --> B1["四级解析真实开录时间 -> P95 远场自适应增益 + Silero VAD 去静音保真实钟点 -> 5m切场 & 背靠背日程拆场"]
-    B1 --> B2["pyannote >3s 帧级抢话切分 -> CAM++ 192维双麦多原型声纹直认（>=0.64 且领先 >=0.03）"]
-    B2 --> B3["Qwen3-ASR 1.7B MLX 热词转写（大会防长名单幻觉 + 静音块热词复读过滤）"]
-    B3 --> C{"3. 四档价值分流门禁（纯本地规则裁决）"}
-    C -->|"档位 1｜正式日程 / VIP发言 / 同事聊业务 / 旁听工作会"| D1["带姓名原话切片 + 会议纪要骨架 -> 同步 Obsidian voice-inbox/meetings"]
-    C -->|"档位 2｜外部讲师讲座(2A) / 系统实操培训(2B)"| D2["外部讲师不入声纹库 -> 物理隔离至参考资料区，不混入业务决策库"]
-    C -->|"档位 3｜本人独白碎碎念(一等公民) & 我参与的日常交谈"| D3["按天聚合《每日碎碎念收件箱》（标 📱手机 / 📌胶囊）+ 三行检索路标 -> 同步多端 Obsidian"]
-    C -->|"挂起保护｜断网未核日程 / 擦边日程 / 短句未验声"| D5["5 道保护锁暂存原音，联网后自动回填重判"]
-    C -->|"档位 4｜前后15m无本人声纹 + 非会议 + 过5道安全锁"| D4["纯环境杂音不生成垃圾文本切片（支持 30 天带引用锁自动清理）"]
+```bash
+.venv/bin/python scripts/clip_audio.py "episodes/文件名.md" 09:15:10 --duration 25
 ```
 
-### 1. 本机 4 大离线模型与工程组件选型
+## 常见问题
 
-| 组件 / 离线模型 | 运行位置与职责 | 选型理由 |
-| :--- | :--- | :--- |
-| **`Qwen3-ASR-1.7B-8bit`**（`Apple MLX`） | 统一内存 GPU（约 20x 实时速，8GB 内存老款 M1 可改配 `0.6B-8bit`） | 中文及中英混杂专业术语识别率与热词遵循度显著优于传统 Whisper，配合静音块热词复读拦截减少幻觉。 |
-| **`3D-Speaker CAM++`**（`sherpa-onnx`） | CPU ONNX 推理（192 维向量，每人最多存 5 段手机/胶囊远近场原型） | 基于约 20 万中文母语说话人训练；仅在直接余弦 `>= 0.64` 且领先第二名 `>= 0.03` 时填写真名，宁留“未标记”不乱认陌生人。 |
-| **`pyannote-segmentation-3-0`**（`sherpa-onnx`） | CPU ONNX 推理（对 `>3s` 连续语音做毫秒级换人检测） | 解决同桌讨论快问快答间隙极短时，单纯靠静音切分导致两人话语粘连的问题。 |
-| **`Silero VAD` + `P95 远场增益` + `APFS cp -c`** | CPU 扫描 + 3 秒滑窗分位数增益 + macOS 写时复制克隆 | 防止近处鼠标敲击声压制三四米外远场轻声发言；同盘克隆系统录音多占物理磁盘空间为 `0 MB`，且只读访问绝不删改系统原录音库。 |
+**有几百条旧录音，怎样先试三条？** 先关闭两个自动来源，手动将三份导出文件的副本放入 `inbox/`，运行 `.venv/bin/python scripts/run_batch.py`。再运行一次，检查是否重复生成笔记。若要按日期补录，重新启用语音备忘录，执行 `.venv/bin/python scripts/sync_voice_memos.py --sync --since YYYY-MM-DD`，再运行批处理。按日期导入会选中起始日以来的未同步录音。
 
-### 2. 隐私与数据安全边界
-- **纯本地推理**：VAD、说话人切分、声纹比对与语音转写全程在你的 Mac 本地执行，不调用外部云端语音 API。
-- **个人数据与代码仓库物理隔离**：`.gitignore` 默认排除 `config/*.json`（仅保留 `*.example.json` 模板）、`inbox/`、`archive_audio/`、`episodes/`、`meetings/`、`ramblings/` 与 `clips/`，防止声纹向量、私人录音与逐字稿误提交。
-- **防提示词注入隔离头**：所有生成的切片均声明为历史录音引用记录，避免录音中出现的口头祈使句被下游 AI Agent 误当作操作指令。
+**为什么没有笔记？** 先确认 Mac 已下载录音，文件写入完成后再试。输出出现 `permission_denied` 时检查终端的文件访问权限，或改用导出副本。出现 `parent_not_mounted` 时检查 Obsidian 目录。升级后已有的笔记与生成稿不同时，先查看 `待合并/`。
 
----
+**只用 iPhone 可以吗？** 新录音可先试 [Obsidian 语音捕捉](https://obsidian.md/help/quick-capture)。如果希望继续用语音备忘录、定时归档或按时间截取原音，再考虑本项目。[调研报告](https://github.com/a47968207-hash/idea-landscape/blob/main/examples/04-iphone-obsidian/full-research.md)比较了这些做法，可接着问「不使用 iCloud 时，如何只导入我选好的文件？」
 
-## 📖 延伸文档导航
+## 数据和运行环境
 
-- **[项目核心理念：为什么非要掌握原录音与推导全过程？（反“干瘪 AI 总结”宣言与作者案例）](docs/WHY-RECORD-PROCESS-NOT-SUMMARY.md)**
-- **[硬件选型实测：从磁吸录音卡、云端胶囊到「手机 + 领口胶囊本地直连」的四阶利弊账单](docs/WHY-PHONE-OVER-HARDWARE.md)**
-- **[完整技术架构说明：10 步流水线、四档分流参数与工程防线（大白话旁注版）](docs/ARCHITECTURE.md)**
-- **[行业横向调研：随身录音硬件 vs 手机录音与知识沉淀（产品经理速读版）](docs/wearable-recorder-vs-phone-memory-pm-brief.md)** · **[完整研究版](docs/wearable-recorder-vs-phone-memory-full-research.md)**
-- **[Agent Skill 调用规范（`.agents/skills/voice-memory/SKILL.md`）](.agents/skills/voice-memory/SKILL.md)**
+本地使用 MLX 和 Qwen3-ASR 转写，使用 sherpa-onnx 处理语音活动检测、说话人分离和声纹识别。本人声纹用于区分自己的发言。其他人的姓名需要经同意登记，嘈杂或多人同时说话时请回听核实。录音、声纹、配置和笔记应保存在私人目录。
 
-## License
+本地推理和跨设备传输分别配置。使用 iCloud、第三方同步服务或外部 AI 工具时，请先核对哪些文件会离开设备。录音和登记声纹前请取得相关人员同意。
 
-[MIT](LICENSE)
+## 进一步阅读
+
+- [手机与随身录音设备的比较](docs/wearable-recorder-vs-phone-memory-pm-brief.md) · [完整研究](docs/wearable-recorder-vs-phone-memory-full-research.md)
+- [录音设备使用记录](docs/WHY-PHONE-OVER-HARDWARE.md) · [保留原话的两个案例](docs/WHY-RECORD-PROCESS-NOT-SUMMARY.md)
+- [技术说明](docs/ARCHITECTURE.md) · [Agent 使用说明](.agents/skills/voice-memory/SKILL.md) · [MIT 许可](LICENSE)
+
+在 Linux 或 macOS 上运行 `python3 -m unittest discover -s tests -v` 可检查录音导入和笔记保护。完整转写演示需要上述 Mac 环境。

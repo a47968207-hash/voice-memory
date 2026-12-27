@@ -22,24 +22,47 @@ else
   .venv/bin/python -m pip install -r requirements.txt
 fi
 
-echo "3️⃣ 下载本机离线 VAD / 帧级换人切分 / 中文声纹 ONNX 模型..."
+echo "3. 下载语音活动检测、说话人分离与声纹识别模型"
 mkdir -p models
-if [[ ! -f "models/silero_vad.onnx" ]]; then
-  curl -L --fail -o models/silero_vad.onnx \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-fi
+work_dir=$(mktemp -d models/.download.XXXXXXXX)
+trap 'rm -rf "$work_dir"' EXIT
+model_base="https://github.com/k2-fsa/sherpa-onnx/releases/download"
 
-if [[ ! -f "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" ]]; then
-  curl -L --fail -o models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
-fi
+verify_file() {
+  test -f "$1" && test "$(shasum -a 256 "$1" | awk '{print $1}')" = "$2"
+}
 
-if [[ ! -f "models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx" ]]; then
-  TMP_TAR="models/pyannote-seg3.tar.bz2"
-  curl -L --fail -o "$TMP_TAR" \
-    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
-  tar -xjf "$TMP_TAR" -C models/
-  rm -f "$TMP_TAR"
+download_model() {
+  local file="$1" url="$2" digest="$3" attempt
+  if verify_file "$file" "$digest"; then return 0; fi
+  for attempt in 1 2 3; do
+    if curl --http1.1 --connect-timeout 15 --speed-time 30 --speed-limit 1024 \
+       --max-time 600 --fail --location --output "$work_dir/part" "$url" &&
+       verify_file "$work_dir/part" "$digest"; then
+      mv "$work_dir/part" "$file"
+      return 0
+    fi
+    echo "第 $attempt 次下载或校验失败，原文件已保留。" >&2
+    sleep "$attempt"
+  done
+  echo "无法取得完整模型 $file。请检查网络或上游版本后重试。" >&2
+  return 1
+}
+
+download_model models/silero_vad.onnx "$model_base/asr-models/silero_vad.onnx" \
+  9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
+speaker=3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx
+download_model "models/$speaker" "$model_base/speaker-recongition-models/$speaker" \
+  e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25
+segment=sherpa-onnx-pyannote-segmentation-3-0
+segment_sha=220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079
+if ! verify_file "models/$segment/model.onnx" "$segment_sha"; then
+  download_model "$work_dir/model.tar.bz2" "$model_base/speaker-segmentation-models/$segment.tar.bz2" \
+    24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
+  tar -xjf "$work_dir/model.tar.bz2" -C "$work_dir" "$segment/model.onnx" "$segment/LICENSE"
+  verify_file "$work_dir/$segment/model.onnx" "$segment_sha"
+  mkdir -p "models/$segment"
+  mv "$work_dir/$segment/model.onnx" "$work_dir/$segment/LICENSE" "models/$segment/"
 fi
 
 echo "4️⃣ 初始化本地私有配置目录 (config/，已设为 Git 忽略且仅当前用户可读写)..."
@@ -57,8 +80,7 @@ if [[ ! -f "config/pending_speakers.json" ]]; then
   chmod 600 config/pending_speakers.json
 fi
 
-echo "✅ 初始化完成！下一步："
-echo "   1) 用手机或电脑录 10 秒自己的声音入库： bash scripts/enroll_me.sh mic   （或 latest-memo）"
-echo "   2) 编辑 config/settings.json 填入你的 Obsidian voice-inbox 路径（可选）"
-echo "   3) 手动试跑一次批处理：               .venv/bin/python scripts/run_batch.py"
-echo "   4) 开启每天 13:00 & 20:30 定时处理：  bash scripts/install_schedule.sh install"
+echo "环境已就绪。首次转写还需要下载语音识别模型。"
+echo "先用合成语音测试，无需读取个人录音。"
+echo ".venv/bin/python scripts/demo.py"
+echo "如需同步，请设置 obsidian_sync.enabled 并指定 voice_inbox_dir。"
