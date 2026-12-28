@@ -129,7 +129,10 @@ def resolve_recording_start(audio_path: Path) -> Tuple[dt.datetime, str]:
         if m:
             g = [int(x) for x in m.groups()]
             sec = g[5] if has_sec else 0
-            return dt.datetime(g[0], g[1], g[2], g[3], g[4], sec, tzinfo=SH_TZ), "filename_pattern"
+            try:
+                return dt.datetime(g[0], g[1], g[2], g[3], g[4], sec, tzinfo=SH_TZ), "filename_pattern"
+            except ValueError:
+                continue
 
     try:
         proc = subprocess.run(

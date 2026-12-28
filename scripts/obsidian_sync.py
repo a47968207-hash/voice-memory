@@ -75,6 +75,7 @@ def publish(
     overview_name: str,
     overview: str,
     extra_items: list[tuple[str, Path]] | None = None,
+    *, selected=None,
 ) -> dict:
     """Run under the batch lock. Keep the last published hashes outside the vault."""
     root = root.resolve()
@@ -103,6 +104,8 @@ def publish(
         yield overview_name, None
 
     for key, file in items():
+        if selected is not None and key not in selected:
+            continue
         path = root / key
         try:
             data = _read(file) if file else overview.encode("utf-8")

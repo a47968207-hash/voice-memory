@@ -27,7 +27,7 @@ description: >-
 
 5. 通过 `episodes.get` 核对结果。人工修改的字段优先，保留已有心得、逐字稿、原音和批注。用户要求整理个人知识库时，按知识库自身规则操作，在对应纪要或知识页中引用实际逐字稿文件。不要因为日期相同而把两场讨论合并。生活相关的录音不写入工作周报。
 
-应用会在 Mac 上自动接收和转写已开启自动同步的胶囊录音。启用 Antigravity 自动整理后，应用会通过 CLI 整理新逐字稿并写回会话。先检查已有结果，避免重复整理。个人知识库中带有 #录音经验 的条目记录单次经历，后续结合其他独立案例再判断能否归纳为规律。未启用时，应用先展示原文摘录。禁止在未经用户授权时将录音或文字提交给其他服务。
+应用会在 Mac 上自动接收和转写已开启自动同步的胶囊录音。自动整理可分别选择 NotePin 和 Apple。恢复时默认处理之后新增的会话，补处理暂停期间的录音前先核对范围。手动导入的录音需按会话授权。启用 Antigravity 自动整理后，应用会通过 CLI 整理新逐字稿并写回会话。先检查已有结果，避免重复整理。个人知识库中带有 #录音经验 的条目记录单次经历，后续结合其他独立案例再判断能否归纳为规律。未启用时，应用先展示原文摘录。禁止在未经用户授权时将录音或文字提交给其他服务。
 
 ## 隐性知识资料命名
 
@@ -49,7 +49,9 @@ description: >-
 | 目标 | 操作 |
 | --- | --- |
 | 自动接收 NotePin S 录音 | 首次安装运行 `bash scripts/setup_models.sh --notepin`，配对后运行 `.venv/bin/python scripts/watch_notepin.py` |
-| 安装可选的 macOS 控制台 | 运行 `bash scripts/setup_models.sh --console` 后执行 `bash scripts/build_macos_app.sh`。日常更新界面和 Python 程序后退出并重新打开应用即可。替换原生应用可能需要重新授权 |
+| 安装可选的 macOS 控制台 | 运行 `bash scripts/setup_models.sh --console` 后执行 `bash scripts/build_macos_app.sh`。日常更新沿用原目录和已签名的应用。更新完成后等任务结束再重新打开应用 |
+| 更新可选控制台 | 在原目录执行 `bash scripts/build_macos_app.sh`。若提示签名身份变化，保留当前应用，并告知用户重新授权的影响。单独打包用 `--build-only` 生成 ZIP |
+| 编辑已登记人员的职能和备注 | 用 `speaker_cli.py tag` 的 `--role` 和 `--remark` 分别维护。只提交需要改动的字段，保留用户已经确认的姓名和资料 |
 | 单独检查 Apple 本地录音 | 在已授权的 Voice Memory 中选择「更多 → Apple 本地录音 → 检查读取」。查看最近检查时间和解码结果，检查时不触发导入或转写 |
 | 体验转写和批注保护 | `.venv/bin/python scripts/demo.py`，使用合成普通话和临时目录 |
 | 查看现有录音来源 | `.venv/bin/python scripts/sync_voice_memos.py --list` 或 `.venv/bin/python scripts/sync_openpin.py --list` |
@@ -75,7 +77,7 @@ description: >-
 
 ## 分类、声纹和原音
 
-- 正式会议与工作讨论可生成 `episodes/` 逐字稿和 `meetings/` 草稿。两台设备记录同一场会议时，程序默认检查至少 45 秒且占较短录音至少 70% 的重叠区间，保留另一份录音供核对。
+- 正式会议与工作讨论可生成 `episodes/` 逐字稿和 `meetings/` 草稿。Apple 与 NotePin 同时录音时，程序先核对时间，再比较逐字稿。无法确认内容一致时，分别保留。误关联时可在备用录音详情选择「取消关联」。
 - 讲座和实操课程单独整理。个人独白与日常交谈写入 `ramblings/`，保留推理过程和时间。日程或说话人信息不足时，检查待确认状态，不自行丢弃录音。
 - 原音默认永久保留 (`"raw_audio_keep_days": "forever"`)，供回听核实与未来多模态模型分析。程序绝不自动删除 Apple 语音备忘录源文件，默认也不删除 NotePin S 硬件内录音。不要为处理一次任务改变自动删除选项。
 - 用户明确要求且相关人员同意后，才可执行 `speaker_cli.py confirm` 或 `enroll`。未确认身份的发言保留为「未标记说话人」。不登记外部讲师、路人或偶然录入的声音。不能根据日程名单直接推断发言者。

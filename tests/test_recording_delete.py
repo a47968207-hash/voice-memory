@@ -104,6 +104,67 @@ class DeleteTests(unittest.TestCase):
         self.assertEqual(self.state.read_bytes(), before)
         self.assertFalse(credentials.load_device_state()["deleted_ids"])
 
+    def test_interrupted_staging_recovers_files(self):
+        plan = self.preview()
+        original = Path.rename
+        def stop(path, target):
+            original(path, target)
+            raise SystemExit()
+        with patch.object(Path, "rename", stop), self.assertRaises(SystemExit):
+            self.commit(plan)
+        self.assertFalse(self.raw.exists())
+        recording_delete.resume(self.root)
+        self.assertTrue(self.raw.exists())
+        self.assertFalse(recording_delete.journal(self.root).exists())
+        self.assertTrue(all(p.exists() for p in self.episodes))
+
+    def test_interrupted_state_update_recovers_records_and_files(self):
+        state = json.loads(self.state.read_text())
+        plan = self.preview()
+        write = run_batch._atomic_write_json
+        def stop(path, data):
+            write(path, data)
+            if path == self.state:
+                raise SystemExit()
+        with patch.object(run_batch, "_atomic_write_json", stop), self.assertRaises(SystemExit):
+            self.commit(plan)
+        self.assertFalse(self.raw.exists())
+        recording_delete.resume(self.root)
+        self.assertEqual(json.loads(self.state.read_text()), state)
+        self.assertTrue(self.raw.exists() and self.copy.exists())
+        self.assertFalse(credentials.load_device_state()["deleted_ids"])
+
+    def test_interrupted_cleanup_is_retried_and_preserves_unrelated_files(self):
+        plan = self.preview()
+        unlink = Path.unlink
+        def fail(path, *args, **kwargs):
+            if ".deleting-" in path.name:
+                raise PermissionError()
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", fail):
+            result = self.commit(plan)
+        self.assertTrue(result["warning"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(recording_delete.journal(self.root).exists())
+        self.assertTrue(list(self.root.rglob("*.deleting-*")))
+        unrelated = self.raw.with_name(".different.deleting-unrelated")
+        unrelated.write_bytes(b"separate")
+        self.assertTrue(api.dispatch_rpc("recordings.recover")["ok"])
+        self.assertFalse(recording_delete.journal(self.root).exists())
+        self.assertEqual(list(self.root.rglob("*.deleting-*")), [unrelated])
+        self.assertTrue(json.loads(self.state.read_text())["processed_files"][self.uid]["user_deleted"])
+        self.assertTrue(self.other.exists() and self.knowledge.exists())
+
+    def test_cleanup_stops_if_a_temporary_file_changes(self):
+        plan = self.preview()
+        with patch.object(Path, "unlink", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.commit(plan)
+        temp = next(self.root.rglob("*.deleting-*"))
+        temp.write_bytes(b"unrelated replacement")
+        with self.assertRaises(ValueError):
+            recording_delete.resume(self.root)
+        self.assertEqual(temp.read_bytes(), b"unrelated replacement")
+
     def test_delete_all_segments_and_local_audio(self):
         self.part.with_name("unrelated.bin").write_bytes(b"unrelated")
         pending = self.root / "config/pending_speakers.json"

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from difflib import SequenceMatcher
 import datetime as dt
 import fcntl
 import hashlib
@@ -27,6 +28,7 @@ VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", SCRIPT_DIR.parent))
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import glossary
+import speaker_profile
 import obsidian_sync
 import sync_openpin
 import sync_schedule
@@ -109,7 +111,7 @@ def parse_keep_days(raw_val: Any) -> Optional[int]:
 
 
 @contextmanager
-def _batch_lock(wait_seconds: float = 0.0):
+def _batch_lock(wait_seconds: float = 0.0, *, recovery=False):
     lock_path = VAULT_ROOT / "config" / ".batch.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     f = lock_path.open("w", encoding="utf-8")
@@ -126,6 +128,9 @@ def _batch_lock(wait_seconds: float = 0.0):
                 raise RuntimeError("已有另一批 voice-memory 任务正在运行，已安全跳过本次重复触发。")
             time.sleep(0.25)
     try:
+        journal = VAULT_ROOT / "config/recording_deletion.json"
+        if not recovery and journal.exists() and _safe_read_state(journal).get("phase") != "cleanup":
+            raise RuntimeError("请先恢复中断的删除操作")
         yield
     finally:
         if acquired:
@@ -229,7 +234,7 @@ def _load_vip_map(voiceprints_db: Optional[Dict[str, Any]] = None) -> Dict[str, 
     out: Dict[str, str] = {}
     for name, info in (db.get("speakers") or {}).items():
         if info.get("vip_alert"):
-            out[name] = (info.get("tag") or "重点关注人物").strip()
+            out[name] = speaker_profile.index_role(info) or "重点关注人物"
     return out
 
 
@@ -657,6 +662,38 @@ def _read_sidecar_capture_source(audio_path: Path) -> str:
     return "external_inbox"
 
 
+VALID_TIERS = {
+    "tier_1_decision",
+    "tier_2a_lecture",
+    "tier_2b_tutorial",
+    "tier_3_personal_chat",
+    "tier_4_ambient_delete",
+    "tier_pending_calendar",
+}
+
+def infer_episode_tier(meta: Dict[str, Any], stem: str) -> str:
+    raw_t = str(meta.get("tier") or "").strip()
+    if raw_t in VALID_TIERS:
+        return raw_t
+    if _TRAINING_TITLE_RE.search(stem):
+        return "tier_2b_tutorial"
+    if _LECTURE_TITLE_RE.search(stem):
+        return "tier_2a_lecture"
+    return "tier_1_decision"
+
+
+def export_keys(meta, filename, meeting=""):
+    tier = infer_episode_tier(meta, Path(filename).stem)
+    if meta.get("duplicate_of_episode") or meta.get("episode_kind") == "personal_rehab_session":
+        return []
+    if tier == "tier_3_personal_chat" and not meta.get("auto_ignored_tier3"):
+        day = str(meta.get("date") or filename[:10])[:10]
+        return [f"ramblings/{day}_每日碎碎念与闪念汇总.md"] if re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day) else []
+    if tier in ("tier_1_decision", "tier_2a_lecture", "tier_2b_tutorial"):
+        return [f"transcripts/{filename}"] + ([meeting] if meeting else [])
+    return []
+
+
 def _infer_meta_capture_source(meta: Dict[str, Any]) -> str:
     src = str(meta.get("capture_source") or "").strip()
     if src:
@@ -677,6 +714,31 @@ def _format_source_badge(capture_source: str) -> str:
     return ""
 
 
+def _speech_text(parts):
+    return re.sub(r"[\W_]", "", "".join(parts).casefold())
+
+
+def _same_speech(left, right):
+    # 短句和缺少文字的录音不自动关联。两端都必须覆盖主要内容。
+    if min(len(left), len(right)) < 16 or min(len(left), len(right)) < max(len(left), len(right)) * .90:
+        return False
+    if left == right:
+        return True
+    # 分块限制长会议的比对时间。匹配不确定时各自保留。
+    if max(len(left), len(right)) > 4000:
+        return False
+    matcher = SequenceMatcher(None, left, right, autojunk=False)
+    if matcher.ratio() < .90:
+        return False
+    for tag, a, b, c, d in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        edge = not a or not c or b == len(left) or d == len(right)
+        if max(b-a, d-c) >= 6 or edge and abs((b-a)-(d-c)) >= 2:
+            return False
+    return True
+
+
 def _load_existing_episode_spans_for_dates(dates: set[str]) -> List[Dict[str, Any]]:
     """加载同日期已有有效切片的时段与采集端来源，用于双端同时开录同一场对话时的防重去重。"""
     spans: List[Dict[str, Any]] = []
@@ -686,7 +748,7 @@ def _load_existing_episode_spans_for_dates(dates: set[str]) -> List[Dict[str, An
     for epf in sorted(ep_dir.glob("*.md")):
         if epf.name[:10] not in dates:
             continue
-        meta, _ = _parse_frontmatter(epf)
+        meta, body = _parse_frontmatter(epf)
         if meta.get("duplicate_of_episode"):
             continue
         try:
@@ -699,6 +761,8 @@ def _load_existing_episode_spans_for_dates(dates: set[str]) -> List[Dict[str, An
                 "episode_id": str(meta.get("episode_id") or epf.stem),
                 "audio_uid": str(meta.get("audio_uid") or ""),
                 "capture_source": _infer_meta_capture_source(meta),
+                "text": _speech_text(line.split("**：", 1)[1] for line in _extract_dialogue_body(body).splitlines()
+                                     if line.startswith("- **[") and "**：" in line),
                 "wall_start": ws,
                 "wall_end": we,
             }
@@ -711,28 +775,29 @@ def _find_cross_source_duplicate(
     audio_uid: str,
     capture_source: str,
     existing_spans: List[Dict[str, Any]],
-    min_overlap_sec: float = 45.0,
+    min_overlap_sec: float = 12.0,
     min_overlap_ratio: float = 0.70,
 ) -> str:
-    """
-    当手机与 NotePin S 在同一时段同时开启录下了同一场对话（跨源重叠 >=45 秒且覆盖较短一方 >=70%）：
-    返回主切片 episode_id，将后处理的另一端标记为双端备份（保留原音与切片，但不重复出会议纪要或碎碎念条目）。
-    """
+    """时间重叠只用于筛选。存在额外发言或文字不符时分别整理。"""
     cur_dur = max(0.0, (ep.wall_end - ep.wall_start).total_seconds())
-    if cur_dur < min_overlap_sec or not capture_source:
+    sources = {"apple_voice_memos", "openpin_notepin_s"}
+    if cur_dur < min_overlap_sec or capture_source not in sources:
         return ""
     for sp in existing_spans:
         if sp["audio_uid"] == audio_uid:
             continue
         other_src = sp.get("capture_source") or ""
-        if other_src and other_src == capture_source:
+        if {capture_source, other_src} != sources:
             continue
         ov = (min(ep.wall_end, sp["wall_end"]) - max(ep.wall_start, sp["wall_start"])).total_seconds()
         if ov < min_overlap_sec:
             continue
         other_dur = max(1.0, (sp["wall_end"] - sp["wall_start"]).total_seconds())
-        ratio = ov / max(1.0, min(cur_dur, other_dur))
-        if ratio >= min_overlap_ratio:
+        if ov / max(cur_dur, other_dur) < min_overlap_ratio:
+            continue
+        if max(cur_dur, other_dur) - ov > 3:
+            continue
+        if _same_speech(_speech_text(t.text for t in ep.turns), sp.get("text", "")):
             return str(sp["episode_id"])
     return ""
 
@@ -914,7 +979,7 @@ def _write_episode_markdown(
 
     if duplicate_of_episode:
         lines.append(
-            f"- **🔁 双端同场备份保护**：本段与另一端主录音 `{duplicate_of_episode}` 时段高度重合，已自动保留原音备份并跳过重复生成会议纪要或碎碎念条目。"
+            f"- **🔁 双端同场备份保护**：本段与另一端主录音 `{duplicate_of_episode}` 录制时间重叠且逐字稿相近，保留原音和逐字稿。"
         )
     if focus_pairs:
         fmt_focus = "、".join(f"`{a[11:16]}–{b[11:16]}`" for a, b in focus_pairs)
@@ -1026,7 +1091,7 @@ def refresh_index_md() -> None:
     """无损刷新 00-index.md：全量扫描状态，独立展示待核实暂存与四档提醒。"""
     idx_path = VAULT_ROOT / "00-index.md"
     vp_speakers = _load_voiceprints_db().get("speakers") or {}
-    vip_map = {k: (v.get("tag") or "重点关注人物").strip() for k, v in vp_speakers.items() if v.get("vip_alert")}
+    vip_map = _load_vip_map({"speakers": vp_speakers})
     pend_path = VAULT_ROOT / "config" / "pending_speakers.json"
 
     def _spk_sort_key(item):
@@ -1044,9 +1109,9 @@ def refresh_index_md() -> None:
         for idx_s, (name, info) in enumerate(sorted(vp_speakers.items(), key=_spk_sort_key), 1):
             cnt = int(info.get("samples_count", 1))
             secs = float(info.get("total_seconds", 0.0))
-            tag_s = (info.get("tag") or "").strip()
+            tag_s = speaker_profile.index_role(info)
             if info.get("vip_alert"):
-                badge = f" 🔥 **[重点标记：{tag_s or '核心决策人'}]**"
+                badge = f" 🔥 **[重点标记：{tag_s or '重点关注人物'}]**"
             elif tag_s:
                 badge = f"（{tag_s}）"
             else:
@@ -1425,7 +1490,7 @@ def refresh_daily_ramblings_md(day: Optional[str] = None) -> List[Path]:
     return written
 
 
-def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None, *, selected=None) -> Dict[str, Any]:
     """将生成的笔记写入 Obsidian，保留读者在目标目录中的修改。"""
     if settings is None:
         settings_p = VAULT_ROOT / "config" / "settings.json"
@@ -1452,13 +1517,11 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) ->
     if ep_dir.exists():
         for epf in sorted(ep_dir.glob("*.md"), reverse=True):
             emeta, _ = _parse_frontmatter(epf)
-            etier = str(emeta.get("tier") or "")
-            ekind = str(emeta.get("episode_kind") or "")
-            if ekind == "personal_rehab_session" or etier in ("tier_4_ambient_delete", "tier_3_personal_chat"):
+            if (not emeta.get("tier") and selected is None
+                    and not (inbox_root / "transcripts" / epf.name).exists()):
+                # 旧会话由使用者在核对历史资料后选择补充。
                 continue
-            if emeta.get("duplicate_of_episode"):
-                continue
-            if etier in ("tier_1_decision", "tier_2a_lecture", "tier_2b_tutorial"):
+            if f"transcripts/{epf.name}" in export_keys(emeta, epf.name):
                 ep_files_for_sync.append((f"transcripts/{epf.name}", epf))
                 ep_titles_for_overview.append((epf.stem, epf.name))
 
@@ -1495,7 +1558,7 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None) ->
         inbox_root,
         "00-语音收件箱（手机Mac全端同步）.md",
         "\n".join(overview) + "\n",
-        extra_items=ep_files_for_sync,
+        extra_items=ep_files_for_sync, selected=selected,
     )
 
 
@@ -1750,14 +1813,15 @@ def run_pipeline(
     dry_run_purge: bool = False,
     wait_lock_seconds: float = 0.0,
     notepin_only: bool = False,
+    retry_uid: str = "",
 ) -> Dict[str, Any]:
     with _batch_lock(wait_seconds=wait_lock_seconds):
         settings = json.loads((VAULT_ROOT / "config" / "settings.json").read_text(encoding="utf-8"))
         state_path = VAULT_ROOT / "config" / "state.json"
 
         # 1. 先从本机苹果语音备忘录与本机 NotePin S 直连目录同步新录音（APFS 零双倍占盘克隆），随后安全重读最新 state.json
-        vm_res = {"status": "skipped"} if notepin_only else sync_voice_memos.sync_new_voice_memos(latest_only=latest_only, settings=settings)
-        op_res = sync_openpin.sync_new_openpin_recordings(latest_only=latest_only, settings=settings, verified_only=notepin_only)
+        vm_res = {"status": "skipped"} if notepin_only or retry_uid else sync_voice_memos.sync_new_voice_memos(latest_only=latest_only, settings=settings)
+        op_res = {"status": "skipped"} if retry_uid else sync_openpin.sync_new_openpin_recordings(latest_only=latest_only, settings=settings, verified_only=notepin_only)
         state = _safe_read_state(state_path)
         processed_map: Dict[str, Any] = state.setdefault("processed_files", {})
 
@@ -1768,7 +1832,7 @@ def run_pipeline(
         ext_sync_dir = os.environ.get("EXTERNAL_AUDIO_SYNC_DIR") or settings.get("external_audio_sync_dir")
         inbox_dir = VAULT_ROOT / "inbox"
         inbox_dir.mkdir(parents=True, exist_ok=True)
-        if not notepin_only and ext_sync_dir and Path(ext_sync_dir).exists():
+        if not retry_uid and not notepin_only and ext_sync_dir and Path(ext_sync_dir).exists():
             for src in Path(ext_sync_dir).rglob("*"):
                 if src.is_file() and src.suffix.lower() in AUDIO_EXTS:
                     src_hash = _sha256(src)
@@ -1784,17 +1848,27 @@ def run_pipeline(
         # 3. 收集待处理任务（恢复 in_progress + inbox 新音频）
         resume_queue: List[Tuple[str, Path, bool]] = []
         for f_hash, info in list(processed_map.items()):
-            if info.get("status") == "in_progress":
+            if info.get("user_deleted") or (retry_uid and retry_uid != f_hash):
+                continue
+            due = info.get("status") == "failed" and info.get("retry_at", 0) <= time.time()
+            if retry_uid and info.get("status") not in ("failed", "in_progress", "done"):
+                continue
+            if retry_uid or due or info.get("status") == "in_progress":
                 for k_path in ("archived_path", "inbox_path"):
                     raw_val = info.get(k_path)
                     if raw_val:
                         ap = VAULT_ROOT / str(raw_val)
-                        if ap.exists():
+                        base = VAULT_ROOT / ("archive_audio" if k_path == "archived_path" else "inbox")
+                        if ap.is_file() and ap.resolve().is_relative_to(base.resolve()) and not ap.is_symlink():
+                            if retry_uid and (_sha256(ap) != f_hash or info.get("episodes_count")):
+                                raise ValueError("原音或会话已变化，请刷新后重试")
                             resume_queue.append((f_hash, ap, k_path == "archived_path"))
                             break
 
-        inbox_files = sorted(
-            p for p in inbox_dir.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXTS
+        if retry_uid and not resume_queue:
+            raise ValueError("找不到待重试的原音")
+        inbox_files = [] if retry_uid else sorted(
+            p for p in inbox_dir.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() in AUDIO_EXTS
         )
         if notepin_only:
             inbox_files = [p for p in inbox_files if _read_sidecar_capture_source(p) == "openpin_notepin_s"]
@@ -1818,6 +1892,8 @@ def run_pipeline(
             if f_hash in seen_hashes:
                 continue
             existing = processed_map.get(f_hash) or {}
+            if existing.get("status") == "failed" and existing.get("retry_at", 0) > time.time():
+                continue
             if existing.get("user_deleted"):
                 # 即使从另一个来源同步到相同内容，也不自动恢复用户删除的录音。
                 continue
@@ -1897,12 +1973,23 @@ def run_pipeline(
         phys_del_enabled = bool(t_cfg.get("tier4_physical_delete_enabled", False)) and not dry_run_purge
 
         pend_path = VAULT_ROOT / "config" / "pending_speakers.json"
-        pend_data = json.loads(pend_path.read_text(encoding="utf-8"))
+        pend_data = _safe_read_state(pend_path)
         pending_list: List[Dict[str, Any]] = pend_data.setdefault("pending", [])
         hotwords_cfg = glossary.build(
             json.loads((VAULT_ROOT / "config" / "hotwords.json").read_text(encoding="utf-8")),
             voiceprints_db,
         )
+
+        failed = []
+        def fail_file(uid, path, stage, exc):
+            info = processed_map.setdefault(uid, {})
+            attempts = int(info.get("attempts", 0)) + 1
+            info.update(status="failed", attempts=attempts, failure_stage=stage,
+                        error=type(exc).__name__, retry_at=time.time() + min(21600, 300 * 2 ** min(attempts-1, 7)))
+            if not info.get("archived_path"):
+                info.update(inbox_path=str(path.relative_to(VAULT_ROOT)), filename=path.name)
+            _atomic_write_json(state_path, state)
+            failed.append({"uid": uid, "stage": stage, "attempts": attempts, "retry_at": info["retry_at"]})
 
         # Phase 1：全批次统一解码、VAD、切场、防冲淡声纹、ASR 转写（先记账后移入归档，保住所有上下文再统一定档）
         prepared_files: List[Dict[str, Any]] = []
@@ -1910,68 +1997,88 @@ def run_pipeline(
         all_batch_episodes: List[EpisodeResult] = []
 
         for f_hash, audio_path, is_archived in work_items:
-            rec_start, time_source = resolve_recording_start(audio_path)
-            rec_date = rec_start.strftime("%Y-%m-%d")
-            batch_dates.add(rec_date)
+            stage = "archive"
+            try:
+                rec_start, time_source = resolve_recording_start(audio_path)
+                rec_date = rec_start.strftime("%Y-%m-%d")
+                if is_archived and processed_map[f_hash].get("recording_start"):
+                    rec_start = dt.datetime.fromisoformat(processed_map[f_hash]["recording_start"]).replace(tzinfo=SH_TZ)
+                    rec_date = rec_start.strftime("%Y-%m-%d")
+                    time_source = processed_map[f_hash].get("time_source", time_source)
+                batch_dates.add(rec_date)
 
-            if is_archived:
-                archived_audio = audio_path
-            else:
-                arch_folder = VAULT_ROOT / "archive_audio" / rec_date
-                arch_folder.mkdir(parents=True, exist_ok=True)
-                unique_prefix = f"{rec_start.strftime('%H%M%S')}_{f_hash[:8]}_"
-                arch_name = audio_path.name if audio_path.name.startswith(unique_prefix) else f"{unique_prefix}{audio_path.name}"
-                archived_audio = arch_folder / arch_name
+                if is_archived:
+                    archived_audio = audio_path
+                else:
+                    arch_folder = VAULT_ROOT / "archive_audio" / rec_date
+                    arch_folder.mkdir(parents=True, exist_ok=True)
+                    unique_prefix = f"{rec_start.strftime('%H%M%S')}_{f_hash[:8]}_"
+                    arch_name = audio_path.name if audio_path.name.startswith(unique_prefix) else f"{unique_prefix}{audio_path.name}"
+                    archived_audio = arch_folder / arch_name
 
-                # 先落盘 in_progress 再执行文件移动，避免中途断电产生未登记孤儿文件
-                processed_map[f_hash] = {
-                    "status": "in_progress",
-                    "filename": archived_audio.name,
-                    "inbox_path": str(audio_path.relative_to(VAULT_ROOT)),
-                    "archived_path": str(archived_audio.relative_to(VAULT_ROOT)),
-                    "recording_start": rec_start.strftime("%Y-%m-%d %H:%M:%S"),
-                    "time_source": time_source,
-                    "started_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
-                }
-                _atomic_write_json(state_path, state)
+                    # 先落盘 in_progress 再执行文件移动，避免中途断电产生未登记孤儿文件
+                    processed_map[f_hash] = {
+                        "attempts": processed_map.get(f_hash, {}).get("attempts", 0),
+                        "status": "in_progress",
+                        "filename": archived_audio.name,
+                        "inbox_path": str(audio_path.relative_to(VAULT_ROOT)),
+                        "archived_path": str(archived_audio.relative_to(VAULT_ROOT)),
+                        "recording_start": rec_start.strftime("%Y-%m-%d %H:%M:%S"),
+                        "time_source": time_source,
+                        "started_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
+                    }
+                    _atomic_write_json(state_path, state)
 
-                shutil.move(str(audio_path), str(archived_audio))
-                for sidecar in (
-                    audio_path.with_suffix(".metadata.json"),
-                    audio_path.with_name(f"{audio_path.stem}_metadata.json"),
-                ):
-                    if sidecar.exists():
-                        shutil.move(str(sidecar), str(archived_audio.with_suffix(".metadata.json")))
+                    shutil.move(str(audio_path), str(archived_audio))
+                    for sidecar in (
+                        audio_path.with_suffix(".metadata.json"),
+                        audio_path.with_name(f"{audio_path.stem}_metadata.json"),
+                    ):
+                        if sidecar.exists():
+                            shutil.move(str(sidecar), str(archived_audio.with_suffix(".metadata.json")))
 
-            sched_rec = today_sched if rec_date == today_str else sync_schedule.get_schedule_for_date(rec_date)
-            waveform = decode_audio_16k_mono(archived_audio)
-            raw_segs = engine.run_vad(waveform)
-            episodes = engine.build_episodes(waveform, rec_start, raw_segs, self_protos=self_protos)
-            skipped_short_speech = bool(engine.last_skipped_short_speech)
-            episodes = engine.split_episodes_on_calendar_boundaries(episodes, sched_rec, rec_start)
-            skipped_short_speech = skipped_short_speech or bool(engine.last_skipped_short_speech)
+                sched_rec = today_sched if rec_date == today_str else sync_schedule.get_schedule_for_date(rec_date)
+                stage = "decode"
+                waveform = decode_audio_16k_mono(archived_audio)
+                if len(waveform) == 0:
+                    raise ValueError("未解码到音频")
+                stage = "transcribe"
+                raw_segs = engine.run_vad(waveform)
+                episodes = engine.build_episodes(waveform, rec_start, raw_segs, self_protos=self_protos)
+                skipped_short_speech = bool(engine.last_skipped_short_speech)
+                episodes = engine.split_episodes_on_calendar_boundaries(episodes, sched_rec, rec_start)
+                skipped_short_speech = skipped_short_speech or bool(engine.last_skipped_short_speech)
 
-            for ep in episodes:
-                engine.match_calendar(ep, sched_rec)
-                ep_tag = f"{ep.wall_start.strftime('%Y%m%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}"
-                engine.diarize_and_identify_speakers(ep, waveform, voiceprints_db, ep_tag)
-                engine.transcribe_episode(ep, waveform, hotwords_cfg)
-                all_batch_episodes.append(ep)
+                for ep in episodes:
+                    engine.match_calendar(ep, sched_rec)
+                    ep_tag = f"{ep.wall_start.strftime('%Y%m%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}"
+                    engine.diarize_and_identify_speakers(ep, waveform, voiceprints_db, ep_tag)
+                    engine.transcribe_episode(ep, waveform, hotwords_cfg)
+                all_batch_episodes.extend(episodes)
 
-            prepared_files.append(
-                {
-                    "f_hash": f_hash,
-                    "archived_audio": archived_audio,
-                    "capture_source": _read_sidecar_capture_source(archived_audio),
-                    "is_resumed": is_archived,
-                    "rec_start": rec_start,
-                    "rec_date": rec_date,
-                    "time_source": time_source,
-                    "sched_status": str(sched_rec.get("status") or "offline_no_cache"),
-                    "episodes": episodes,
-                    "skipped_short_speech": skipped_short_speech,
-                }
-            )
+                prepared_files.append(
+                    {
+                        "f_hash": f_hash,
+                        "archived_audio": archived_audio,
+                        "capture_source": _read_sidecar_capture_source(archived_audio),
+                        "is_resumed": is_archived,
+                        "rec_start": rec_start,
+                        "rec_date": rec_date,
+                        "time_source": time_source,
+                        "sched_status": str(sched_rec.get("status") or "offline_no_cache"),
+                        "episodes": episodes,
+                        "skipped_short_speech": skipped_short_speech,
+                    }
+                )
+
+            except Exception as exc:
+                if isinstance(exc, (MemoryError, ImportError)) or (
+                    isinstance(exc, FileNotFoundError) and (stage != "archive" and exc.filename != str(archived_audio))) or (
+                    isinstance(exc, OSError) and exc.errno in (28, 30)) or (
+                    stage == "transcribe" and isinstance(exc, RuntimeError)
+                    and any(key in str(exc).lower() for key in ("模型", "model", "out of memory", "metal"))):
+                    raise
+                fail_file(f_hash, audio_path, stage, exc)
 
         # Phase 2：跨文件/跨午夜收集全批次本人开口窗口 + 加载已有切片时段用于双端同场防重 -> 统一四档定档 & 安全控制落盘
         self_windows = _collect_self_speech_windows(
@@ -1990,142 +2097,159 @@ def run_pipeline(
             episodes = item["episodes"]
             skipped_short_speech = item["skipped_short_speech"]
 
-            ep_summaries = []
-            dropped_tier4_count = 0
-            saw_uncertainty = skipped_short_speech
-            manual_overrides_map: Dict[str, Any] = state.get("manual_tier_overrides") or {}
+            pending_start, spans_start = len(pending_list), len(existing_spans)
+            try:
+                ep_summaries = []
+                dropped_tier4_count = 0
+                saw_uncertainty = skipped_short_speech
+                manual_overrides_map: Dict[str, Any] = state.get("manual_tier_overrides") or {}
 
-            for ep in episodes:
-                pins, has_unparsed_pins = _read_sidecar_pins(archived_audio, ep)
-                if has_unparsed_pins:
-                    saw_uncertainty = True
-                near_self = _is_near_self_voice(ep, self_windows, max_gap_sec=near_win_sec)
-                ep_id_cand = f"{ep.wall_start.strftime('%Y-%m-%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}"
-                span_override_key = f"{f_hash}:{int(round(ep.raw_start_sec))}"
-                ov_entry = manual_overrides_map.get(ep_id_cand) or manual_overrides_map.get(span_override_key)
-                is_manual_ov = isinstance(ov_entry, dict) and bool(ov_entry.get("tier"))
-                if is_manual_ov:
-                    ov_tier = str(ov_entry["tier"])
-                    tier_tuple = (
-                        ov_tier,
-                        bool(ov_entry.get("crystallized", ov_tier == "tier_4_ambient_delete")),
-                        False,
-                    )
-                else:
-                    tier_tuple = _classify_episode_tier(
+                for ep in episodes:
+                    pins, has_unparsed_pins = _read_sidecar_pins(archived_audio, ep)
+                    if has_unparsed_pins:
+                        saw_uncertainty = True
+                    near_self = _is_near_self_voice(ep, self_windows, max_gap_sec=near_win_sec)
+                    ep_id_cand = f"{ep.wall_start.strftime('%Y-%m-%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}"
+                    span_override_key = f"{f_hash}:{int(round(ep.raw_start_sec))}"
+                    ov_entry = manual_overrides_map.get(ep_id_cand) or manual_overrides_map.get(span_override_key)
+                    is_manual_ov = isinstance(ov_entry, dict) and bool(ov_entry.get("tier"))
+                    if is_manual_ov:
+                        ov_tier = str(ov_entry["tier"])
+                        tier_tuple = (
+                            ov_tier,
+                            bool(ov_entry.get("crystallized", ov_tier == "tier_4_ambient_delete")),
+                            False,
+                        )
+                    else:
+                        tier_tuple = _classify_episode_tier(
+                            ep,
+                            vip_map_batch,
+                            pins,
+                            settings,
+                            near_self=near_self,
+                            extra_terms=extra_terms,
+                            enrolled_colleagues=colleagues_batch,
+                            sched_status=sched_status,
+                            has_unparsed_pins=has_unparsed_pins,
+                            time_source=time_source,
+                            skipped_short_speech=skipped_short_speech,
+                        )
+                    tier_val, _, drop_t4 = tier_tuple
+                    if tier_val == "tier_pending_calendar":
+                        saw_uncertainty = True
+
+                    if drop_t4:
+                        for rec in ep.pending_records:
+                            if rec.get("sample_wav"):
+                                Path(rec["sample_wav"]).unlink(missing_ok=True)
+                        ep.pending_records.clear()
+                        dropped_tier4_count += 1
+                        continue
+
+                    ai_focus = _compute_ai_focus_windows(ep, settings)
+                    dup_of = _find_cross_source_duplicate(ep, f_hash, capture_source, existing_spans)
+                    ep_md = _write_episode_markdown(
                         ep,
-                        vip_map_batch,
-                        pins,
+                        rec_start,
+                        time_source,
+                        archived_audio,
+                        f_hash,
                         settings,
-                        near_self=near_self,
-                        extra_terms=extra_terms,
-                        enrolled_colleagues=colleagues_batch,
-                        sched_status=sched_status,
-                        has_unparsed_pins=has_unparsed_pins,
-                        time_source=time_source,
-                        skipped_short_speech=skipped_short_speech,
+                        precomputed_tier=tier_tuple,
+                        ai_focus_windows=ai_focus,
+                        capture_source=capture_source,
+                        duplicate_of_episode=dup_of,
+                        manual_tier_override=is_manual_ov,
                     )
-                tier_val, _, drop_t4 = tier_tuple
-                if tier_val == "tier_pending_calendar":
-                    saw_uncertainty = True
+                    touched_files = [str(ep_md.relative_to(VAULT_ROOT))]
+                    mt_md = None
+                    if tier_val == "tier_1_decision" and not dup_of:
+                        mt_md = _write_meeting_scaffold(ep, ep_md, f_hash)
+                        touched_files.append(str(mt_md.relative_to(VAULT_ROOT)))
+                    if not dup_of:
+                        existing_spans.append(
+                            {
+                                "episode_id": f"{ep.wall_start.strftime('%Y-%m-%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}",
+                                "audio_uid": f_hash,
+                                "capture_source": capture_source,
+                                "text": _speech_text(t.text for t in ep.turns),
+                                "wall_start": ep.wall_start,
+                                "wall_end": ep.wall_end,
+                            }
+                        )
 
-                if drop_t4:
                     for rec in ep.pending_records:
-                        if rec.get("sample_wav"):
-                            Path(rec["sample_wav"]).unlink(missing_ok=True)
-                    ep.pending_records.clear()
-                    dropped_tier4_count += 1
-                    continue
+                        rec["files"] = touched_files
+                        if not rec.get("id") or not any(x.get("id") == rec["id"] for x in pending_list):
+                            pending_list.append(rec)
 
-                ai_focus = _compute_ai_focus_windows(ep, settings)
-                dup_of = _find_cross_source_duplicate(ep, f_hash, capture_source, existing_spans)
-                ep_md = _write_episode_markdown(
-                    ep,
-                    rec_start,
-                    time_source,
-                    archived_audio,
-                    f_hash,
-                    settings,
-                    precomputed_tier=tier_tuple,
-                    ai_focus_windows=ai_focus,
-                    capture_source=capture_source,
-                    duplicate_of_episode=dup_of,
-                    manual_tier_override=is_manual_ov,
-                )
-                touched_files = [str(ep_md.relative_to(VAULT_ROOT))]
-                mt_md = None
-                if tier_val == "tier_1_decision" and not dup_of:
-                    mt_md = _write_meeting_scaffold(ep, ep_md, f_hash)
-                    touched_files.append(str(mt_md.relative_to(VAULT_ROOT)))
-                if not dup_of:
-                    existing_spans.append(
+                    ep_summaries.append(
                         {
-                            "episode_id": f"{ep.wall_start.strftime('%Y-%m-%d_%H%M')}_{ep.index:02d}_{f_hash[:6]}",
-                            "audio_uid": f_hash,
+                            "episode_md": str(ep_md.relative_to(VAULT_ROOT)),
+                            "meeting_md": str(mt_md.relative_to(VAULT_ROOT)) if mt_md else None,
                             "capture_source": capture_source,
-                            "wall_start": ep.wall_start,
-                            "wall_end": ep.wall_end,
+                            "duplicate_of_episode": dup_of or None,
+                            "wall_window": f"{ep.wall_start.strftime('%H:%M:%S')}–{ep.wall_end.strftime('%H:%M:%S')}",
+                            "speech_seconds": ep.speech_seconds,
+                            "calendar_status": ep.calendar_status,
+                            "matched_title": (ep.matched_event or {}).get("title"),
+                            "tier": tier_val,
+                            "speakers": ep.speakers_summary,
                         }
                     )
 
-                for rec in ep.pending_records:
-                    rec["files"] = touched_files
-                    pending_list.append(rec)
+                purged_t4_only = False
+                can_phys_del_empty = (
+                    phys_del_enabled
+                    and not ep_summaries
+                    and dropped_tier4_count > 0
+                    and not saw_uncertainty
+                )
+                if can_phys_del_empty:
+                    archived_audio.unlink(missing_ok=True)
+                    archived_audio.with_suffix(".metadata.json").unlink(missing_ok=True)
+                    purged_t4_only = True
 
-                ep_summaries.append(
+                processed_map[f_hash] = {
+                    "status": "done",
+                    "filename": archived_audio.name,
+                    "archived_path": "" if purged_t4_only else str(archived_audio.relative_to(VAULT_ROOT)),
+                    "recording_start": rec_start.strftime("%Y-%m-%d %H:%M:%S"),
+                    "time_source": time_source,
+                    "processed_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
+                    "episodes_count": len(ep_summaries),
+                    "dropped_tier4_count": dropped_tier4_count,
+                    "tier4_preview_only": (dropped_tier4_count > 0 and not ep_summaries and not purged_t4_only),
+                    "purged_tier4_only": purged_t4_only,
+                    "purged_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds") if purged_t4_only else "",
+                    "purge_reason": "tier4_ambient_only" if purged_t4_only else "",
+                }
+                _atomic_write_json(state_path, state)
+                _atomic_write_json(pend_path, pend_data)
+                batch_results.append(
                     {
-                        "episode_md": str(ep_md.relative_to(VAULT_ROOT)),
-                        "meeting_md": str(mt_md.relative_to(VAULT_ROOT)) if mt_md else None,
-                        "capture_source": capture_source,
-                        "duplicate_of_episode": dup_of or None,
-                        "wall_window": f"{ep.wall_start.strftime('%H:%M:%S')}–{ep.wall_end.strftime('%H:%M:%S')}",
-                        "speech_seconds": ep.speech_seconds,
-                        "calendar_status": ep.calendar_status,
-                        "matched_title": (ep.matched_event or {}).get("title"),
-                        "tier": tier_val,
-                        "speakers": ep.speakers_summary,
+                        "file": archived_audio.name,
+                        "resumed": item["is_resumed"],
+                        "recording_start": rec_start.strftime("%Y-%m-%d %H:%M:%S"),
+                        "episodes": ep_summaries,
+                        "dropped_tier4_count": dropped_tier4_count,
+                        "purged_tier4_only": purged_t4_only,
                     }
                 )
 
-            purged_t4_only = False
-            can_phys_del_empty = (
-                phys_del_enabled
-                and not ep_summaries
-                and dropped_tier4_count > 0
-                and not saw_uncertainty
-            )
-            if can_phys_del_empty:
-                archived_audio.unlink(missing_ok=True)
-                archived_audio.with_suffix(".metadata.json").unlink(missing_ok=True)
-                purged_t4_only = True
+            except Exception as exc:
+                if isinstance(exc, (MemoryError, ImportError)) or isinstance(exc, OSError) and exc.errno in (28, 30):
+                    raise
+                del pending_list[pending_start:]
+                del existing_spans[spans_start:]
+                fail_file(f_hash, archived_audio, "save", exc)
 
-            processed_map[f_hash] = {
-                "status": "done",
-                "filename": archived_audio.name,
-                "archived_path": "" if purged_t4_only else str(archived_audio.relative_to(VAULT_ROOT)),
-                "recording_start": rec_start.strftime("%Y-%m-%d %H:%M:%S"),
-                "time_source": time_source,
-                "processed_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds"),
-                "episodes_count": len(ep_summaries),
-                "dropped_tier4_count": dropped_tier4_count,
-                "tier4_preview_only": (dropped_tier4_count > 0 and not ep_summaries and not purged_t4_only),
-                "purged_tier4_only": purged_t4_only,
-                "purged_at": dt.datetime.now(SH_TZ).isoformat(timespec="seconds") if purged_t4_only else "",
-                "purge_reason": "tier4_ambient_only" if purged_t4_only else "",
-            }
-            _atomic_write_json(state_path, state)
-            _atomic_write_json(pend_path, pend_data)
-            batch_results.append(
-                {
-                    "file": archived_audio.name,
-                    "resumed": item["is_resumed"],
-                    "recording_start": rec_start.strftime("%Y-%m-%d %H:%M:%S"),
-                    "episodes": ep_summaries,
-                    "dropped_tier4_count": dropped_tier4_count,
-                    "purged_tier4_only": purged_t4_only,
-                }
-            )
-
+        if retry_uid:
+            if batch_results:
+                refresh_daily_ramblings_md(day=batch_results[0]["recording_start"][:10])
+                refresh_index_md()
+            return {"status": "processed", "files_processed": len(batch_results),
+                    "details": batch_results, "failed_files": failed}
         backfilled_cnt = backfill_pending_intranet_episodes(engine, settings, state=state, dry_run_purge=dry_run_purge)
         keep_days = parse_keep_days((settings.get("retention") or {}).get("raw_audio_keep_days", "forever"))
         purge_info = purge_expired_raw_audio(keep_days, state, dry_run=dry_run_purge)
@@ -2142,6 +2266,7 @@ def run_pipeline(
             "obsidian_sync_details": obs_sync,
             "daily_ramblings_updated": [str(p.relative_to(VAULT_ROOT)) for p in ram_written],
             "files_processed": len(batch_results),
+            "failed_files": failed,
             "backfilled_offline_episodes": backfilled_cnt,
             "details": batch_results,
             "purge_dry_run": dry_run_purge,
@@ -2158,15 +2283,16 @@ def main() -> int:
     parser.add_argument("--latest", action="store_true", help="在配置的时间范围内处理最新一条录音")
     parser.add_argument("--dry-run-purge", action="store_true", help="仅预览可清理的过期原音及档位4拟删除结果，不执行实际删除")
     parser.add_argument("--wait-lock-seconds", type=float, default=0.0, help="遇到并发批处理锁时的最长等待秒数")
+    parser.add_argument("--retry-audio", default="", help="仅重新处理指定的已归档原音")
     args = parser.parse_args()
     res = run_pipeline(
-        force=args.force,
+        force=args.force, retry_uid=args.retry_audio,
         notepin_only=args.notepin_only,
         latest_only=args.latest,
         dry_run_purge=args.dry_run_purge,
         wait_lock_seconds=args.wait_lock_seconds,
     )
-    if not args.notepin_only:
+    if not args.notepin_only and not args.retry_audio:
         def status(name):
             item = res.get(name)
             return item.get("status") if isinstance(item, dict) else item
@@ -2176,7 +2302,7 @@ def main() -> int:
             "apple_read_check": res.get("apple_read_check"),
             "pin": status("openpin_notepin_sync"),
             "notes": status("obsidian_inbox_sync"),
-            "processed": res.get("files_processed", 0)
+            "processed": res.get("files_processed", 0), "failed": len(res.get("failed_files", []))
         })
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sync = res.get("obsidian_sync_details", {})

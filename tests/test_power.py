@@ -126,6 +126,65 @@ class BluetoothTests(unittest.TestCase):
         self.hw.disconnect_notepin.assert_called_once()
         self.auto.transcribe.assert_called_once_with(all_sources=True)
 
+    def test_partial_delivery_after_local_run_and_restart(self):
+        self.auto.configure(False)
+        self.auto.request.write_text("{}")
+        self.hw.connection_status.return_value = {"connected":False}
+        self.hw.get_driver_status.return_value = {"has_pem_keys":True,"serial_tail":"1234"}
+        self.hw.connect_notepin.return_value = {"connected":False}
+        with patch.object(autosync, "permission_hint", return_value=""):
+            self.auto.tick()
+        self.assertTrue(self.auto.local_done)
+        self.hw.connection_status.return_value = {"connected":True}
+        self.hw.list_notepin_files.return_value = {"ok": True, "files":[
+            {"session_id":41, "size":30000}, {"session_id":42, "size":40000}]}
+        self.hw.sync_notepin_ble.return_value = {"ok":False,"downloaded_count":1,"files":[
+            {"status":"new","session_id":41}, {"status":"partial","session_id":42}]}
+        self.auto.tick()
+        self.auto.tick()
+        self.assertEqual(self.auto.transcribe.call_count, 2)
+        self.assertEqual(self.auto.status()["transfer_pending"], 1)
+        self.auto.deadline = time.time()-10
+        self.auto.tick()
+        self.assertFalse(self.auto.request.exists())
+        restarted = autosync.AutoSync(self.root, lambda:False)
+        self.assertEqual(restarted.status()["transfer_pending"], 1)
+        restarted.track_transfer({42:40000},{"files":[{"status":"new","session_id":42}]})
+        restored = autosync.AutoSync(self.root, lambda:False)
+        self.assertEqual(restored.status()["transfer_ready"], 1)
+        with patch.object(restored,"transcribe",return_value=True) as process:
+            restored.tick()
+            process.assert_called_once_with()
+        self.assertEqual(restored.status()["transfer_ready"], 0)
+        self.assertEqual(restored.status()["transfer_pending"], 0)
+
+    def test_pending_local_retry_never_connects_to_pin(self):
+        self.auto.configure(False)
+        (self.root/"archive_audio").mkdir()
+        for name in ("a.wav", "b.wav"):
+            (self.root/"archive_audio"/name).write_bytes(b"sample")
+        (self.root/"config/state.json").write_text(json.dumps({"processed_files":{
+            "a":{"status":"failed","archived_path":"archive_audio/a.wav","retry_at":0},
+            "b":{"status":"failed","archived_path":"archive_audio/b.wav","retry_at":time.time()+600}}}))
+        self.auto.tick()
+        self.auto.transcribe.assert_called_once_with(retry_uid="a")
+        self.hw.connect_notepin.assert_not_called()
+
+    def test_restart_between_verified_receipt_and_driver_return(self):
+        rec = self.root / "recordings"
+        rec.mkdir()
+        self.hw.get_recordings_dir.return_value = rec
+        self.auto.track_transfer({41:3,42:4}, {})
+        for sid in (41,42):
+            (rec / f"{sid}.ogg").write_bytes(b"ogg")
+            (rec / f"{sid}.complete.json").write_text(json.dumps({"verified":True,"bytes":3 if sid==41 else 4}))
+        fresh = autosync.AutoSync(self.root, lambda:False)
+        self.assertEqual(fresh.reconcile_transfer(), {"ready":["41"],"waiting":["42"]})
+        with patch.object(fresh,"transcribe",return_value=False):
+            fresh.tick()
+            self.assertEqual(fresh.status()["transfer_ready"],1)
+        self.hw.connect_notepin.assert_not_called()
+
     def test_offline_bounded_retry(self):
         self.auto.configure(False)
         self.hw.connection_status.return_value = {"connected": False}

@@ -39,6 +39,7 @@
       </div>
     </header>
     <div class="hidden" id="jobBanner"><span id="jobMessage"></span><div id="jobBarFill"></div></div>
+    <div class="attention hidden" id="cleanupNotice" role="alert">上次删除尚未完成，部分文件仍可能保留。<button class="btn text" id="recoverDelete">重试恢复或清理</button></div>
     <section class="tab-panel active split" id="panel-overview">
       <div class="master">
         <div class="tools">
@@ -52,7 +53,7 @@
           </div>
           <div class="flex hidden" id="filterOptions">
             <select aria-label="录音来源" id="source"><option value="">全部来源</option><option value="apple_voice_memos">语音备忘录</option><option value="openpin_notepin_s">NotePin S</option><option value="external_inbox">本地导入</option></select>
-            <select aria-label="处理状态" id="status"><option value="">全部状态</option><option value="pending">待转写</option><option value="done">已转写</option><option value="todo">待总结</option><option value="linked">有关联知识</option><option value="unlinked">未关联知识</option><option value="kept">已留存</option></select>
+            <select aria-label="处理状态" id="status"><option value="">全部状态</option><option value="pending">待转写</option><option value="attention">需要核对</option><option value="done">已转写</option><option value="todo">待总结</option><option value="linked">有关联知识</option><option value="unlinked">未关联知识</option><option value="kept">已留存</option></select>
           </div>
         </div>
         <div class="scroll" id="recordingList"></div>
@@ -86,6 +87,7 @@
           </div>
           <div class="card">
             <h2>已登记的声纹</h2>
+            <p class="profileHelp">自动填写的建议可直接修改或清空。确认后，备注仅保存在声纹档案中。</p>
             <div id="enrolledSpeakersWrap"></div>
           </div>
         </div>
@@ -203,7 +205,8 @@
           <div class="card">
             <div class="flex between"><h2>Antigravity</h2><small id="organizerState"></small></div>
             <label class="switch">自动生成主题、分类和摘要<input type="checkbox" class="toggle" id="organizeOn"></label>
-            <label class="switch">同时整理 Apple 语音备忘录<input type="checkbox" class="toggle" id="appleOn"></label>
+            <label class="switch">整理 NotePin 录音<input type="checkbox" class="toggle" id="pinOn"></label>
+            <label class="switch">整理 Apple 语音备忘录<input type="checkbox" class="toggle" id="appleOn"></label>
             <label class="switch">将可复用的经验写入隐性知识<input type="checkbox" class="toggle" id="knowledgeOn"></label>
             <label class="switch">整理模型<select id="aiModel"><option value="gemini-4-carbon-high">Gemini Carbon · 高</option><option value="gemini-4-neon-low">Gemini Neon · 快速</option><option value="gemini-4-neon-medium">Gemini Neon · 标准</option><option value="">Antigravity 默认模型</option></select></label>
             <p>自动整理会将新会话文字交给 Antigravity，使用当前账号的模型额度。原音和声纹留在本机。隐性知识单独写入个人知识库。</p>
@@ -213,7 +216,8 @@
             <label class="switch">原音保留时间<select id="cfgKeepDays"><option value="forever">永久保留</option><option value="90">90 天</option><option value="30">30 天</option></select></label>
             <label class="switch">自动同步文字到 Obsidian<input type="checkbox" class="toggle" id="cfgObsidianEnabled"></label>
             <p>同步每日笔记、会议草稿与相应逐字稿。原音和声纹保留在本机。个人知识库可以单独读取本机逐字稿。</p>
-            <button class="btn" id="btnObsidianSync">立即同步文字</button>
+            <div class="flex wrap"><button class="btn" id="previewNotes">核对历史资料</button>
+              <button class="btn text" id="btnObsidianSync">同步全部文字</button></div>
             <details>
               <summary>更多设置</summary>
               <label class="switch">只使用本机日程缓存<input type="checkbox" class="toggle" id="cfgOfflineCacheOnly"></label>

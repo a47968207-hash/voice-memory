@@ -6,7 +6,7 @@ Transcribe NotePin S, iPhone and Apple Watch recordings on an Apple Silicon Mac.
 
 **The macOS console is optional.** The command-line receiver handles automatic NotePin S transfers on its own.
 
-[中文说明](README.md) · [NotePin setup](#notepin) · [Scheduling](#schedule) · [Optional desktop console](#console) · [Speaker review](#voices) · [Updates](#upgrade)
+[中文说明](README.md) · [NotePin setup](#notepin) · [Scheduling](#schedule) · [Speaker CLI](#speaker-cli) · [Optional desktop console](#console) · [Speaker review](#voices) · [Updates](#upgrade)
 
 The demo transcribes 17.7 seconds of synthesized Mandarin, extracts a six-second clip and preserves an edit during a second sync.
 
@@ -55,6 +55,18 @@ bash scripts/enroll_me.sh file "/path/to/solo.m4a"
 
 The first automatic import looks back 24 hours by default. To list Voice Memos visible to your terminal, run `.venv/bin/python scripts/sync_voice_memos.py --list`.
 
+<a id="speaker-cli"></a>
+## Edit speaker profiles from the command line
+
+The base installation can edit existing profiles. For example, if Lin has agreed to voice enrollment, check the registered name and update the role and notes.
+
+```bash
+.venv/bin/python scripts/speaker_cli.py list
+.venv/bin/python scripts/speaker_cli.py tag "Lin" --role "Product designer" --remark "Reviews mobile screens with me"
+```
+
+Omitted fields keep their values. Use `--remark ""` to clear a note. Editing a profile preserves voice samples. The role may appear in the local index. Notes stay out of the index and meeting minutes. Avoid sensitive details in commands because your shell may keep a history.
+
 <a id="schedule"></a>
 ## Schedule a daily check
 
@@ -83,7 +95,7 @@ open "/Applications/Voice Memory.app"
 
 For NotePin S, allow Bluetooth access and migrate your Open Pin pairing under More → NotePin S → More Device Options. Skip pairing for local files. Immediate transfer is off on a new installation. Turn it on under More to receive recordings as they finish. Closing the window keeps the receiver active. Quit the app before starting the command-line receiver.
 
-Smart mode listens for recording events over Bluetooth Low Energy. It checks for missed recordings every five minutes and on reconnection. The daily check includes local Apple Voice Memos. Both automatic modes use Bluetooth and keep the originals on the recorder. More lets you adjust the interval, battery threshold and quiet hours. Turn off Smart mode to use the schedule alone.
+Smart mode listens for recording events over Bluetooth Low Energy. It checks for missed recordings every five minutes and on reconnection. The daily check includes local Apple Voice Memos. Both automatic modes use Bluetooth and keep the originals on the recorder. More lets you adjust the interval, battery threshold and quiet hours. For scheduled transfers only, disable immediate transfer and keep the daily schedule enabled.
 
 If the recorder is unavailable during a scheduled check, the app processes local files first and tries to reconnect for up to five minutes. Later scheduled checks or a Smart mode reconnection can retrieve missed recordings.
 
@@ -91,10 +103,20 @@ To pair with your iPhone, pause the Mac connection for ten minutes under More. F
 
 ### Check Apple Voice Memos
 
-Use More → Apple Local Recordings → Check Read Access to decode local Voice Memos without importing or transcribing them. This check includes local recordings older than the initial import window. Terminal and the console have separate permissions. If access is denied, check Voice Memory in [Privacy & Security](https://support.apple.com/guide/mac-help/mchl211c911f/mac) and reopen the app.
+Use More → Apple Local Recordings → Check Read Access to decode local Voice Memos without importing or transcribing them. This check includes local recordings older than the initial import window. Terminal and the console have separate permissions. A successful check clears an earlier access warning in the device view. If access is still denied, check Voice Memory in [Privacy & Security](https://support.apple.com/guide/mac-help/mchl211c911f/mac) and reopen the app.
+
+### Recover recordings and check notes
+
+A failed file keeps its original audio and retry time while other recordings continue. In All Sessions, filter for items needing review. You can play, transcribe again or delete an archived recording without a transcript. A repaired copy is imported as a separate local recording. A scheduled transfer queues verified recordings locally even if Bluetooth disconnects. Incomplete transfers wait for the next connection.
+
+For simultaneous Apple and NotePin recordings, the app compares both timing and speech text. You can unlink a backup in its session view. If deletion is interrupted, reopening the console restores files before commit or finishes removing the confirmed copies after commit. The history check in More lets you select missing transcripts, meeting notes and daily notes individually.
+
+NotePin and Apple have separate automatic organization switches. Resuming processes future sessions by default. Select a source to include its recordings from the pause. Manually imported recordings require per-session consent. The knowledge tab distinguishes unsupported quotes, no reusable experience, disabled publishing and write failures. You can retry publishing saved insights without calling the model again. After a speaker correction, review changes to generated summaries and optionally append a correction to linked knowledge pages. Handwritten notes stay intact.
 
 <a id="voices"></a>
 ### Review speaker suggestions
+
+Under Enrolled Voices, edit Role and Notes separately. When you enroll someone from a session, the app suggests a role from that speaker’s own description of their work. It uses the session topic or enrollment source for notes. If the role is unclear, the field stays blank. Edit suggestions at enrollment or confirm them later in the list. Saving an empty field clears it. Adding samples preserves your edits. Notes stay out of meeting minutes and the index.
 
 Choose “This is me” to correct a speaker in one session. After 30 seconds without another edit, the app compares unconfirmed clips locally and suggests names for you to review. Use Review Now to start immediately. Temporary embeddings stay in memory during the review. The review leaves past transcripts and enrolled profiles unchanged. If similar clips from separate recordings match your corrections, you can listen and explicitly add a sample to your profile. Existing personal samples are preserved.
 
@@ -113,9 +135,15 @@ For Obsidian, enable `obsidian_sync.enabled` and set `voice_inbox_dir` to a dedi
 
 Run `git pull --ff-only` from your checkout. If dependencies have changed, rerun the setup command for your installation. Existing settings are preserved. Command-line users only need to restart their receiver.
 
-The optional console loads its interface and Python code from the checkout by default. Keep it in a trusted directory. Quit and reopen the console after routine updates. The installer verifies the current app and preserves its signature when native components are unchanged.
+### Update the optional macOS console
 
-To replace native components or migrate from a bundled interface, quit the app and run `bash scripts/build_macos_app.sh --replace-native`. macOS may request permission again when the ad hoc signature changes. Set `VOICE_MEMORY_SIGN_IDENTITY` to use an installed signing identity. Use `--build-only` to stage a build with bundled web assets without installing it.
+Keep the original checkout in a trusted directory. After updating it, run `bash scripts/build_macos_app.sh`. The optional console uses a single installation at `/Applications/Voice Memory.app`. Routine interface and Python updates keep the signed app intact. Quit and reopen it after recording and processing finish to load the changes.
+
+- **Permissions.** The installer checks the project path, identifier and signature. For native changes it checks that each version satisfies the other's [Apple code signing requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/). Failed checks leave the current app in place.
+- **Native updates.** Quit the app and run `bash scripts/build_macos_app.sh --replace-native` to rebuild and check native components. A change to an ad hoc signed binary can prompt macOS to request access again. Append `--allow-identity-change` only if you accept that change. To keep using an installed developer signing identity, specify it with `VOICE_MEMORY_SIGN_IDENTITY`. A failed post-install check restores the previous app.
+- **Build without installing.** Use `bash scripts/build_macos_app.sh --build-only` to create `macos/build/Voice Memory.zip`. It includes web assets and still uses the local checkout. Temporary app bundles are cleaned up after the build. Routine updates do not require unzipping an archive.
+
+After updating, check Voice Memos under More → Apple Local Recordings → Check Read Access. If you use NotePin S, check its connection under More.
 
 See [the processing guide](docs/ARCHITECTURE.md) for how the receiver, transcription and optional console work together.
 

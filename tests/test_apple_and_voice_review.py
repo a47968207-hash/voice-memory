@@ -9,10 +9,27 @@ from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import run_batch
-from dashboard import api, apple_check, voice_review
+from dashboard import api, apple_check, autosync, voice_review
 
 
 class AppleTests(unittest.TestCase):
+    def test_newer_permission_check_only_changes_display(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config").mkdir()
+            auto = autosync.AutoSync(root, lambda: False)
+            original = {"apple": "permission_denied", "checked_at": "2026-12-01T16:00:00+08:00"}
+            auto.sources.write_text(json.dumps(original))
+            check = root / "config/apple_verify.json"
+            self.assertEqual(auto.display_sources(), original)
+            for status, stamp in [("ok", "07:59:59"), ("permission_denied", "08:01:00"),
+                                  ("partial", "08:01:00"), ("ok", "invalid")]:
+                check.write_text(json.dumps({"status": status, "checked_at": "2026-12-01T" + stamp + "+00:00"}))
+                self.assertEqual(auto.display_sources(), original)
+            check.write_text(json.dumps({"status": "ok", "checked_at": "2026-12-01T08:01:00+00:00"}))
+            self.assertEqual(auto.display_sources()["apple"], "ok")
+            self.assertEqual(auto.source_status(), original)
+
     def test_read_only_and_skipped_files(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

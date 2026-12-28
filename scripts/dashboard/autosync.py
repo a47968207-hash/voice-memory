@@ -83,6 +83,9 @@ class AutoSync:
         self.phase = "off"
         self.in_batch = False
         self.request = root / "config/schedule_pending.json"
+        self.queue = root / "config/transfer_queue.json"
+        self.retry_block = 0
+        self.retry_after = {}
         self.scheduled = False
         self.last_request = None
         self.paused_request = None
@@ -137,19 +140,37 @@ class AutoSync:
         except (OSError, ValueError):
             return {}
 
+    def display_sources(self):
+        """显示最近一次权限核对结果，保留批处理原始记录供后续补录使用。"""
+        last = self.source_status()
+        if last.get("apple") not in {"permission_denied", "dir_not_found"}:
+            return last
+        try:
+            report = json.loads((self.root / "config/apple_verify.json").read_text())
+            if isinstance(report, dict) and report.get("status") == "ok":
+                verified = dt.datetime.fromisoformat(report["checked_at"])
+                attempted = dt.datetime.fromisoformat(last["checked_at"])
+                if verified > attempted:
+                    return {**last, "apple": "ok", "apple_verified_at": report["checked_at"]}
+        except (KeyError, OSError, TypeError, ValueError):
+            pass
+        return last
+
     def status(self):
         with self.lock:
             stamp = self._mtime()
             if stamp != self.summary_mtime:
                 self.change += 1
                 self.summary_mtime = stamp
-            sources = self.source_status()
+            sources = self.display_sources()
             message = self.message
             if self.phase == "idle" and sources.get("apple") == "permission_denied":
                 message = "已连接 · Apple 录音未授权"
             elif self.phase == "idle" and sources.get("apple") == "dir_not_found":
                 message = "已连接 · 未找到 Apple 录音目录"
-            return {"options": self.options, "report": self.last_report,
+            queue = run_batch._safe_read_state(self.queue)
+            return {"transfer_pending": len(queue.get("waiting", [])),
+                    "transfer_ready": len(queue.get("ready", [])), "options": self.options, "report": self.last_report,
                     "phone_until": self.phone_until, "readings": power.readings(self.root),
                     "pairing_conflict": self.pairing_conflict,
                     "enabled": self.enabled, "message": message, "sources": sources, "phase": self.phase,
@@ -225,13 +246,61 @@ class AutoSync:
                     return True
         return False
 
-    def transcribe(self, all_sources=False):
+    def track_transfer(self, requested, result):
+        queue = run_batch._safe_read_state(self.queue)
+        ready, waiting = set(queue.get("ready", [])), set(queue.get("waiting", []))
+        waiting.update(map(str, requested))
+        for entry in result.get("files", []):
+            key = str(entry.get("session_id"))
+            if entry.get("status") in ("new", "exists") and key in waiting:
+                waiting.discard(key)
+                ready.add(key)
+        if ready:
+            self.local_done = False
+        run_batch._atomic_write_json(self.queue, {"ready": sorted(ready), "waiting": sorted(waiting)})
+
+    def reconcile_transfer(self):
+        """接收中途退出后，以驱动写入的逐份校验记录为准。"""
+        queue = run_batch._safe_read_state(self.queue)
+        if queue.get("waiting"):
+            directory = driver.get_recordings_dir()
+            found = [key for key in queue["waiting"] if str(key).isdigit() and
+                     (directory / f"{key}.ogg").is_file() and
+                     sync_openpin._read_builtin_driver_sidecars(directory, key)["driver_verified"]]
+            if found:
+                self.track_transfer([], {"files": [{"session_id": key, "status": "exists"} for key in found]})
+                queue = run_batch._safe_read_state(self.queue)
+        return queue
+
+    def process_local(self, all_sources=False):
+        success = self.transcribe(all_sources=True) if all_sources else self.transcribe()
+        if self.queue.exists():
+            queue = run_batch._safe_read_state(self.queue)
+            if success:
+                # 已导入的转写失败由单文件重试接管，未导入的正常副本继续排队。
+                synced = run_batch._safe_read_state(self.root / "config/state.json").get("openpin_synced", {})
+                directory = driver.get_recordings_dir()
+                cutoff = run_batch._safe_read_state(self.root / "config/state.json").get("openpin_watermark_ts", 0)
+                queue["ready"] = [key for key in queue.get("ready", []) if key not in synced and
+                                  not (key.isdigit() and 1700000000 < int(key) < cutoff) and
+                                  f"{key}.ogg" not in synced and (directory / f"{key}.ogg").is_file()
+                                  and sync_openpin._read_builtin_driver_sidecars(directory, key)["driver_verified"]]
+                if queue["ready"]:
+                    queue["retry_at"] = time.time() + 300
+            else:
+                queue["retry_at"] = time.time() + 60
+            run_batch._atomic_write_json(self.queue, queue)
+        return success
+
+    def transcribe(self, all_sources=False, retry_uid=None):
         self.in_batch = True
         self.update("transcribing", "正在本机转写")
         try:
             cmd = [str(self.root / ".venv/bin/python"), str(self.root / "scripts/run_batch.py"),
                    "--wait-lock-seconds", "60"]
-            if not all_sources:
+            if retry_uid:
+                cmd.extend(["--retry-audio", retry_uid])
+            elif not all_sources:
                 cmd.append("--notepin-only")
             try:
                 res = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=10800)
@@ -290,7 +359,7 @@ class AutoSync:
     def complete_schedule(self):
         if self.driver_enabled and self.options["disconnect"] and not self.enabled:
             self.release()
-        if not self.transcribe(all_sources=True):
+        if not self.process_local(all_sources=True):
             self.last_report = "本机处理未完成，将自动重试"
             return False
         message = "已检查本机和胶囊" if self.driver_enabled else "已检查本机"
@@ -361,6 +430,21 @@ class AutoSync:
         if self.busy() or driver.get_sync_progress().get("active"):
             return 5
         if not self.scheduled:
+            # 只恢复已经接收的本机任务，不为重试转写而建立设备连接。
+            queue = self.reconcile_transfer()
+            if queue.get("ready") and time.time() >= queue.get("retry_at", 0):
+                self.process_local()
+                return 10
+            if time.time() >= self.retry_block:
+                self.retry_block = time.time() + 60
+                for uid, row in run_batch._safe_read_state(self.root / "config/state.json").get("processed_files", {}).items():
+                    if (row.get("status") in ("failed", "in_progress") and not row.get("user_deleted")
+                            and max(row.get("retry_at", 0), self.retry_after.get(uid, 0)) <= time.time()):
+                        if not any((self.root / row[key]).is_file() for key in ("archived_path", "inbox_path") if row.get(key)):
+                            continue
+                        if not self.transcribe(retry_uid=uid):
+                            self.retry_after[uid] = time.time() + 300
+                        return 10
             if self.release_pending:
                 self.release()
             if not self.enabled:
@@ -373,7 +457,8 @@ class AutoSync:
             # 一个定时任务只在短时间内尝试连接。未取回的原件留在胶囊中。
             if not self.enabled:
                 self.release()
-            local = self.local_done or self.transcribe(all_sources=True)
+            queue = self.reconcile_transfer()
+            local = (self.local_done and not self.pending() and not queue.get("ready")) or self.process_local(all_sources=True)
             report = "已检查本机，胶囊待下次补取" if local else "本机与胶囊均待重试"
             if local and self.source_status().get("apple") in {"permission_denied", "dir_not_found"}:
                 report = "Apple 录音待读取，胶囊待下次补取"
@@ -394,7 +479,7 @@ class AutoSync:
                 if not self.enabled and phase != "recording" and self.options["disconnect"]:
                     self.release()
                 if not self.local_done:
-                    self.local_done = self.transcribe(all_sources=True)
+                    self.local_done = self.process_local(all_sources=True)
                     if self.local_done:
                         self.update(phase, message)
         return delay
@@ -409,7 +494,7 @@ class AutoSync:
             return 5
         if not self.scheduled and self.enabled and self.pending():
             # 即使本机转写尚未完成，也要接收后续录音。
-            if not self.transcribe():
+            if not self.process_local():
                 self.next_list = 0
         state = driver.connection_status()
         if not (self.enabled or self.scheduled):
@@ -503,7 +588,13 @@ class AutoSync:
         self.update("receiving", "正在接收录音")
         if self.scheduled and not self.request.exists():
             return 1
-        result = driver.sync_notepin_ble(auto_delete_from_device=False, stable_files=stable)
+        self.track_transfer(stable, {})
+        try:
+            result = driver.sync_notepin_ble(auto_delete_from_device=False, stable_files=stable)
+        except Exception:
+            self.reconcile_transfer()
+            raise
+        self.track_transfer(stable, result)
         self.received |= bool(result.get("downloaded_count"))
         self.previous = {}
         run_batch._atomic_write_json(self.root / "config/last_transfer.json", {
@@ -514,7 +605,7 @@ class AutoSync:
         })
         if result.get("downloaded_count"):
             self.change += 1
-            if self.enabled and not self.scheduled and not self.transcribe():
+            if self.enabled and not self.scheduled and not self.process_local():
                 return 60
         entries = result.get("files", [])
         finished = {entry["session_id"] for entry in entries if entry.get("status") in ("exists", "new")}

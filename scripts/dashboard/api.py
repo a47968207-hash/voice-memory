@@ -43,7 +43,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import glossary
-from dashboard import library, autosync, organize, scheduler, recording_delete, apple_check, voice_review
+import speaker_profile
+from dashboard import followup, library, autosync, organize, scheduler, recording_delete, apple_check, voice_review
 import obsidian_sync  # noqa: E402
 import run_batch  # noqa: E402
 import speaker_cli  # noqa: E402
@@ -74,14 +75,7 @@ PENDING_PATH = VAULT_ROOT / "config" / "pending_speakers.json"
 HOTWORDS_PATH = VAULT_ROOT / "config" / "hotwords.json"
 FFMPEG = "/opt/homebrew/bin/ffmpeg" if Path("/opt/homebrew/bin/ffmpeg").exists() else "ffmpeg"
 
-VALID_TIERS = {
-    "tier_1_decision",
-    "tier_2a_lecture",
-    "tier_2b_tutorial",
-    "tier_3_personal_chat",
-    "tier_4_ambient_delete",
-    "tier_pending_calendar",
-}
+VALID_TIERS = run_batch.VALID_TIERS
 
 TIER_LABELS = {
     "tier_1_decision": "档位 1 · 会议与工作讨论",
@@ -180,6 +174,8 @@ def _check_obsidian_key_status(obs_root: Optional[Path], ledger: Dict[str, str],
     if obs_root is None:
         return "disabled"
     target = obs_root / rel_key
+    if target.is_symlink() or target.parent.is_symlink():
+        return "handwritten_preserved"
     if not target.exists():
         return "not_synced"
     try:
@@ -193,6 +189,9 @@ def _check_obsidian_key_status(obs_root: Optional[Path], ledger: Dict[str, str],
     rec_hash = ledger.get(rel_key)
     if rec_hash and rec_hash != cur_hash:
         return "handwritten_preserved"
+    local = VAULT_ROOT / ("episodes" if rel_key.startswith("transcripts/") else Path(rel_key).parent) / Path(rel_key).name
+    if local.is_file() and not local.is_symlink() and run_batch._sha256(local) != cur_hash:
+        return "outdated" if rec_hash else "handwritten_preserved"
     return "synced"
 
 
@@ -223,15 +222,7 @@ def _parse_dialogue_turns(body: str) -> List[Dict[str, Any]]:
     return turns
 
 
-def _infer_episode_tier(meta: Dict[str, Any], stem: str) -> str:
-    raw_t = str(meta.get("tier") or "").strip()
-    if raw_t in VALID_TIERS:
-        return raw_t
-    if run_batch._TRAINING_TITLE_RE.search(stem):
-        return "tier_2b_tutorial"
-    if run_batch._LECTURE_TITLE_RE.search(stem):
-        return "tier_2a_lecture"
-    return "tier_1_decision"
+_infer_episode_tier = run_batch.infer_episode_tier
 
 
 def _episode_display_title(meta: Dict[str, Any], stem: str) -> str:
@@ -273,30 +264,38 @@ def api_recordings_list() -> Dict[str, Any]:
     state = run_batch._safe_read_state(STATE_PATH)
     obs_root, obs_ledger = _load_obsidian_ledger(settings)
     sessions = library.load(VAULT_ROOT)
+    jobs = run_batch._safe_read_state(VAULT_ROOT / "config/organizer_jobs.json")
     name_groups = api_hotwords_get()["person_groups"]
     documents = library.catalog(settings)
     processed_map: Dict[str, Any] = state.get("processed_files") or {}
+    by_path = {row["archived_path"]: uid for uid, row in processed_map.items() if row.get("archived_path")}
+    pages = {doc["key"]: doc["body"] for doc in documents if doc["key"].startswith("tacit-knowledge/")}
 
-    mt_by_ep_ref: Dict[str, str] = {}
+    mt_by_ep_ref: Dict[str, List[str]] = {}
     mt_dir = VAULT_ROOT / "meetings"
     if mt_dir.exists():
         for mtf in mt_dir.glob("*.md"):
             mmeta, _ = run_batch._parse_frontmatter(mtf)
             ep_ref = str(mmeta.get("episode_ref") or "")
             if ep_ref:
-                mt_by_ep_ref[ep_ref] = f"meetings/{mtf.name}"
+                mt_by_ep_ref.setdefault(ep_ref, []).append(f"meetings/{mtf.name}")
 
     items: List[Dict[str, Any]] = []
     referenced_hashes: set[str] = set()
+    referenced_paths = set()
+    actual_counts = {}
     tier_counts: Dict[str, int] = {k: 0 for k in VALID_TIERS}
 
     ep_dir = VAULT_ROOT / "episodes"
     if ep_dir.exists():
         for epf in sorted(ep_dir.glob("*.md"), reverse=True):
             meta, body = run_batch._parse_frontmatter(epf)
-            auid = str(meta.get("audio_uid") or "")
+            auid = str(by_path.get(meta.get("raw_audio_path")) or meta.get("audio_uid") or "")
             if auid:
                 referenced_hashes.add(auid)
+                actual_counts[auid] = actual_counts.get(auid, 0) + 1
+            if meta.get("raw_audio_path"):
+                referenced_paths.add(meta["raw_audio_path"])
             tier = _infer_episode_tier(meta, epf.stem)
             tier_counts[tier] = tier_counts.get(tier, 0) + 1
             cap_src = run_batch._infer_meta_capture_source(meta) or "external_inbox"
@@ -306,34 +305,35 @@ def api_recordings_list() -> Dict[str, Any]:
             raw_bytes = raw_p.stat().st_size if raw_exists and raw_p else 0
 
             rel_ep = f"episodes/{epf.name}"
-            mt_rel = mt_by_ep_ref.get(rel_ep, "")
+            meetings = mt_by_ep_ref.get(rel_ep, [])
+            mt_rel = meetings[0] if meetings else ""
             date_s = str(meta.get("date") or epf.name[:10])[:10]
-            if tier == "tier_3_personal_chat":
-                obs_key = f"ramblings/{date_s}_每日碎碎念与闪念汇总.md"
-                obs_st = _check_obsidian_key_status(obs_root, obs_ledger, obs_key)
-            elif tier in ("tier_1_decision", "tier_2a_lecture", "tier_2b_tutorial"):
-                if meta.get("duplicate_of_episode"):
-                    obs_st = "duplicate_backup"
-                else:
-                    st_tr = _check_obsidian_key_status(obs_root, obs_ledger, f"transcripts/{epf.name}")
-                    st_mt = _check_obsidian_key_status(obs_root, obs_ledger, mt_rel) if mt_rel else "not_synced"
-                    if "conflict_pending_merge" in (st_tr, st_mt):
-                        obs_st = "conflict_pending_merge"
-                    elif "handwritten_preserved" in (st_tr, st_mt):
-                        obs_st = "handwritten_preserved"
-                    elif "synced" in (st_tr, st_mt):
-                        obs_st = "synced"
-                    else:
-                        obs_st = st_tr
-            else:
-                obs_st = "local_only"
+            keys = run_batch.export_keys(meta, epf.name, mt_rel)
+            if mt_rel and mt_rel in keys:
+                keys.extend(meetings[1:])
+            exports = {key: _check_obsidian_key_status(obs_root, obs_ledger, key) for key in keys}
+            obs_st = "duplicate_backup" if meta.get("duplicate_of_episode") else "local_only"
+            if exports:
+                obs_st = next((status for status in ("not_synced", "conflict_pending_merge", "handwritten_preserved",
+                              "outdated", "disabled") if status in exports.values()), "synced")
 
             turns = _parse_dialogue_turns(body)
+            job = jobs.get(epf.name, {})
+            progress = {k: job[k] for k in ("citations", "knowledge", "summary", "page", "unverified", "error") if k in job}
+            if not progress.get("knowledge") and sessions.get(epf.name, {}).get("agent", {}).get("insights"):
+                marker = f"<!-- voice-memory:{run_batch.recording_id(epf.name)} -->"
+                linked = next((key for key, text in pages.items() if marker in text), "")
+                progress.update(knowledge="written" if linked else "available", page=linked)
+            if job.get("knowledge") == "written" and (
+                    f"<!-- voice-memory:{run_batch.recording_id(epf.name)} -->" not in pages.get(job.get("page"), "")):
+                progress["knowledge"] = "missing"
             preview_txt = " / ".join(f"{t['speaker']}：{t['text'][:42]}" for t in turns[:2])
 
             items.append(
                 {
-                    "item_type": "episode",
+                    "item_type": "episode", "progress": progress,
+                    "signature": library.version({"turns": turns}),
+                    "speaker_review": sessions.get(epf.name, {}).get("speaker_review", []),
                     "id": str(meta.get("episode_id") or epf.stem),
                     "episode_filename": epf.name,
                     **library.describe({**meta, "tier": tier}, turns, sessions.get(epf.name, {}), name_groups),
@@ -354,7 +354,7 @@ def api_recordings_list() -> Dict[str, Any]:
                     "pins_count": int(meta.get("hardware_pins_count") or 0),
                     "turns_count": len(turns),
                     "preview_text": preview_txt,
-                    "obsidian_status": obs_st,
+                    "obsidian_status": obs_st, "exports": exports,
                     "meeting_doc": mt_rel,
                     "user_deleted": bool(processed_map.get(auid, {}).get("user_deleted") or sessions.get(epf.name, {}).get("audio_deleted")),
                     "raw_audio_rel": raw_rel,
@@ -369,7 +369,10 @@ def api_recordings_list() -> Dict[str, Any]:
     inbox_dir = VAULT_ROOT / "inbox"
     if inbox_dir.exists():
         for p in sorted(inbox_dir.iterdir(), reverse=True):
-            if p.is_file() and p.suffix.lower() in run_batch.AUDIO_EXTS and not p.name.startswith("."):
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() in run_batch.AUDIO_EXTS and not p.name.startswith("."):
+                if any(r.get("user_deleted") and r.get("bytes") == p.stat().st_size for r in processed_map.values()):
+                    if processed_map.get(run_batch._sha256(p), {}).get("user_deleted"):
+                        continue
                 rec_st, _ = run_batch.resolve_recording_start(p)
                 src = run_batch._read_sidecar_capture_source(p)
                 items.append(
@@ -484,15 +487,24 @@ def api_recordings_list() -> Dict[str, Any]:
                     }
                 )
 
-    # Also include in_progress or tier4_preview_only audio records that have no episode .md
+    # 已归档原音也可以独立于逐字稿显示。
+    for uid, row in recording_delete.untracked(VAULT_ROOT, processed_map, referenced_paths).items():
+        processed_map[uid] = row
+    mismatches = [{"uid": uid, "date": row.get("recording_start", ""), "expected": row["episodes_count"],
+                   "actual": actual_counts.get(uid, 0)} for uid, row in processed_map.items()
+                  if not row.get("user_deleted") and row.get("status") == "done" and
+                  row.get("episodes_count", 0) != actual_counts.get(uid, 0) and "episodes_count" in row]
     for f_hash, pinfo in processed_map.items():
-        if f_hash in referenced_hashes or f_hash[:6] in {m[:6] for m in referenced_hashes}:
+        if f_hash in referenced_hashes or pinfo.get("archived_path") in referenced_paths or pinfo.get("user_deleted"):
             continue
         st_val = str(pinfo.get("status") or "")
-        if st_val == "in_progress" or pinfo.get("tier4_preview_only"):
+        if st_val in ("in_progress", "failed", "done") or pinfo.get("tier4_preview_only"):
             arch_rel = str(pinfo.get("archived_path") or "")
             arch_p = (VAULT_ROOT / arch_rel) if arch_rel else None
-            ex = bool(arch_p and arch_p.exists())
+            ex = bool(arch_p and arch_p.is_file() and not arch_p.is_symlink() and
+                      arch_p.resolve().is_relative_to((VAULT_ROOT / "archive_audio").resolve()))
+            if not ex:
+                continue
             rec_s = str(pinfo.get("recording_start") or "")
             is_t4 = bool(pinfo.get("tier4_preview_only"))
             if is_t4:
@@ -502,15 +514,17 @@ def api_recordings_list() -> Dict[str, Any]:
                     "item_type": "processed_audio_only",
                     "id": f"audio::{f_hash[:12]}",
                     "episode_filename": "",
-                    "title": Path(pinfo.get("filename") or "本地录音").stem,
+                    "title": f"{rec_s[11:16]} 的录音" if rec_s else "本地录音",
+                    "retry_at": pinfo.get("retry_at"), "failure_stage": pinfo.get("failure_stage"),
+                    "attempts": pinfo.get("attempts", 0),
                     "date": rec_s[:10],
                     "wall_start": rec_s,
                     "wall_end": "",
                     "speech_seconds": 0.0,
-                    "source": "openpin_notepin_s" if "_pin_" in str(pinfo.get("filename") or "") else "apple_voice_memos",
-                    "transcribe_status": "skipped" if is_t4 else "in_progress",
+                    "source": run_batch._read_sidecar_capture_source(arch_p),
+                    "transcribe_status": "skipped" if st_val == "done" else st_val,
                     "tier": "tier_4_ambient_delete" if is_t4 else "",
-                    "tier_label": TIER_LABELS["tier_4_ambient_delete"] if is_t4 else "上次转写中断（下次自动恢复）",
+                    "tier_label": "已留存",
                     "episode_kind": "ambient_noise" if is_t4 else "",
                     "manual_tier_override": False,
                     "duplicate_of_episode": "",
@@ -518,7 +532,7 @@ def api_recordings_list() -> Dict[str, Any]:
                     "vip_speakers": [],
                     "pins_count": 0,
                     "turns_count": 0,
-                    "preview_text": "判定为无本人参与且无会议特征的环境背景音，原音仍安全保留在本地归档。" if is_t4 else "",
+                    "preview_text": "",
                     "obsidian_status": "local_only",
                     "meeting_doc": "",
                     "raw_audio_rel": arch_rel,
@@ -531,14 +545,15 @@ def api_recordings_list() -> Dict[str, Any]:
 
     library.connect(items, documents)
     items.sort(key=lambda x: (x.get("wall_start") or x.get("date") or ""), reverse=True)
-    pending_cnt = sum(1 for x in items if x["transcribe_status"] in ("pending", "in_progress"))
+    pending_cnt = sum(1 for x in items if x["transcribe_status"] in ("pending", "in_progress", "failed"))
     episode_cnt = sum(1 for x in items if x["item_type"] == "episode")
 
     return {
         "summary": {
             "total_items": len(items),
             "episodes_count": episode_cnt,
-            "pending_count": pending_cnt,
+            "cleanup_pending": recording_delete.journal(VAULT_ROOT).exists(),
+            "pending_count": pending_cnt, "archive_differences": mismatches,
             "tier_counts": tier_counts,
         },
         "items": items,
@@ -846,6 +861,8 @@ def _replace_speaker_structured_in_episode(epf: Path, old_label: str, new_name: 
         raise ValueError("无法定位原发言，请刷新后再试")
     _backup_config_file(epf, "speech")
     run_batch._write_if_changed(epf, "\n".join(lines) + "\n")
+    followup.mark(VAULT_ROOT, epf, old_label, new_name, selected, old_label in labels,
+                  _load_settings(), _backup_config_file)
     for mtf in (VAULT_ROOT / "meetings").glob("*.md"):
         mm, _ = run_batch._parse_frontmatter(mtf)
         if mm.get("episode_ref") != f"episodes/{epf.name}" or mtf.is_symlink():
@@ -920,6 +937,13 @@ def _merge_or_remove(p):
     return {"ok": True, "episodes": changed}
 
 
+def _profile_suggestion(meta, session, turns, *, existing=False):
+    title = (session.get("title") or (session.get("agent") or {}).get("title")
+             or meta.get("topic") or meta.get("session_title") or meta.get("matched_meeting_title"))
+    return speaker_profile.suggest((t["text"] for t in turns), title, meta.get("date"),
+                                   "" if existing else "会话登记")
+
+
 def _speaker_catalog():
     marks = run_batch._safe_read_state(VAULT_ROOT / "config/voice_review.json")
     marked = []
@@ -945,6 +969,9 @@ def _speaker_catalog():
         )
     enrolled.sort(key=lambda x: (0 if x["is_self"] else (1 if x["vip_alert"] else 2), x["name"]))
 
+    legacy = {s["name"] for s in enrolled if "profile_draft" not in speakers_map[s["name"]]
+              and not {"role", "remark"}.issubset(speakers_map[s["name"]])}
+    suggestions = {}
     self_name = run_batch._resolve_self_display_name(speakers_map)
     sessions = library.load(VAULT_ROOT)
     anonymous_items: List[Dict[str, Any]] = []
@@ -971,7 +998,20 @@ def _speaker_catalog():
                 stamp = [stat.st_size, stat.st_mtime_ns, stat.st_ino]
             except (OSError, ValueError):
                 stamp = None
-            title = library.describe(meta, turns, sessions.get(epf.name, {}))["title"]
+            session = sessions.get(epf.name, {})
+            title = library.describe(meta, turns, session)["title"]
+            # 旧档案仅在读取时展示建议，不改写声纹库。
+            if legacy:
+                known = {}
+                for turn in turns:
+                    if turn["speaker"] in legacy:
+                        known.setdefault(turn["speaker"], []).append(turn)
+                for person, group in known.items():
+                    suggestion = _profile_suggestion(meta, session, group, existing=True)
+                    if any(suggestion.values()):
+                        suggestions[person] = suggestion
+                        legacy.discard(person)
+
             def clip(turn):
                 token = voice_review.clip_id(epf.name, meta, turns, turn)
                 return {"key": library.version([token, stamp, turn["speaker"]]),
@@ -1001,9 +1041,13 @@ def _speaker_catalog():
                 best = max(group, key=lambda x: len(x["text"]))
                 anonymous_items.append({
                     **clip(best), "id": f"{epf.name}::{label}", "tier": tier,
+                    "profile_suggestion": _profile_suggestion(meta, session, group),
                     "tier_label": TIER_LABELS.get(tier, tier), "turns_count": len(group),
                     "estimated_seconds": round(sum(x["est_dur"] for x in group), 1),
                 })
+    for person in enrolled:
+        name = person["name"]
+        person.update(speaker_profile.fields(speakers_map[name], suggestions.get(name)))
     return ({"self_display_name": self_name, "enrolled_speakers": enrolled,
              "anonymous_clusters": anonymous_items}, marked, speakers_map)
 
@@ -1011,7 +1055,7 @@ def _speaker_catalog():
 def api_speakers_list():
     data, marked, people = _speaker_catalog()
     status, result = _review.results()
-    valid = result.get("profile") == library.version(people)
+    valid = result.get("profile") == voice_review.voice_version(people)
     active = {x["key"] for x in marked}
     data["review"] = status
     data["candidates"] = [x for x in result.get("candidates", []) if valid and x["key"] in active]
@@ -1228,6 +1272,7 @@ def _save_voiceprint_with_backup(
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
     max_protos: int = 5,
+    *, role=None, remark=None, suggestion=None,
 ) -> Dict[str, Any]:
     import numpy as np
 
@@ -1248,8 +1293,6 @@ def _save_voiceprint_with_backup(
         entry["prototypes"] = protos
         entry["samples_count"] = int(entry.get("samples_count", 1)) + 1
         entry["total_seconds"] = round(float(entry.get("total_seconds", 0.0)) + speech_sec, 1)
-        if tag is not None:
-            entry["tag"] = tag.strip()
         if vip_alert is not None:
             entry["vip_alert"] = bool(vip_alert)
         entry["updated_at"] = now_s
@@ -1261,21 +1304,25 @@ def _save_voiceprint_with_backup(
             "prototypes": [norm_v],
             "samples_count": 1,
             "total_seconds": round(speech_sec, 1),
-            "tag": (tag or "").strip(),
+            "tag": "",
             "vip_alert": bool(vip_alert) if vip_alert is not None else False,
             "created_at": now_s,
             "updated_at": now_s,
         }
 
+        suggestion = suggestion or speaker_profile.suggest(day=now_s, origin="音频登记")
+        speaker_profile.update(speakers[name], suggestion=suggestion)
+    info = speakers[name]
+    speaker_profile.update(info, role=role if role is not None else tag, remark=remark)
     run_batch._atomic_write_json(VOICEPRINTS_PATH, db)
 
-    info = speakers[name]
     return {
         "name": name,
         "samples_count": info["samples_count"],
         "total_seconds": info["total_seconds"],
         "vip_alert": bool(info.get("vip_alert")),
         "tag": str(info.get("tag") or ""),
+        **speaker_profile.fields(info),
     }
 
 
@@ -1286,7 +1333,7 @@ def api_speakers_enroll_from_episode(
     confirmed_consent: bool = False,
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
-    mode: str = "auto", preview=None,
+    mode: str = "auto", preview=None, role=None, remark=None,
 ) -> Dict[str, Any]:
     """Option B: Verified colleague consent -> extract >=4s clean speech, backup & enroll into voiceprints.json, rename target episode."""
     epf = _validate_episode_path(episode_filename)
@@ -1304,8 +1351,16 @@ def api_speakers_enroll_from_episode(
             raise ValueError("请从待确认声音中选择样本")
         samples = _extract_speaker_waveform_from_episode(epf, placeholder, preview)
         emb, speech_sec = _validate_clean_speech_and_extract_embedding(samples, min_speech_sec=4.0)
+        suggestion = None
+        if clean_name not in people:
+            meta, body = run_batch._parse_frontmatter(epf)
+            group = [t for t in _parse_dialogue_turns(body) if t["speaker"] == placeholder]
+            suggestion = _profile_suggestion(meta, library.load(VAULT_ROOT).get(epf.name, {}), group)
         saved = _save_voiceprint_with_backup(
             name=clean_name,
+            suggestion=suggestion,
+            role=role if suggestion else None,
+            remark=remark if suggestion else None,
             emb=emb,
             speech_sec=speech_sec,
             tag=tag,
@@ -1405,13 +1460,15 @@ def api_speakers_enroll_self(
             name=self_name,
             emb=emb,
             speech_sec=speech_sec,
+            suggestion=speaker_profile.suggest(day=_now_iso(), origin="麦克风登记" if enroll_filename else "本人录音登记"),
         )
         run_batch.refresh_index_md()
 
     return {"ok": True, "self_speaker": saved, "speech_seconds_used": speech_sec}
 
 
-def api_speakers_update_meta(name: str, tag: Optional[str] = None, vip_alert: Optional[bool] = None) -> Dict[str, Any]:
+def api_speakers_update_meta(name: str, tag: Optional[str] = None, vip_alert: Optional[bool] = None,
+                             *, role=None, remark=None, version=None) -> Dict[str, Any]:
     target = str(name or "").strip()
     if not target:
         raise ValueError("缺少说话人姓名")
@@ -1422,19 +1479,24 @@ def api_speakers_update_meta(name: str, tag: Optional[str] = None, vip_alert: Op
         speakers = db.get("speakers") or {}
         if target not in speakers:
             raise KeyError(f"声纹库中不存在: {target}")
-        _backup_config_file(VOICEPRINTS_PATH, "voiceprints")
         entry = speakers[target]
-        if tag is not None:
-            entry["tag"] = str(tag).strip()[:64]
+        if version is not None and version != library.version(entry):
+            raise ValueError("声纹档案已更新，请重新载入并核对后再保存")
+        previous_display = (speaker_profile.index_role(entry), bool(entry.get("vip_alert")))
+        speaker_profile.update(entry, role=role if role is not None else tag, remark=remark)
+        _backup_config_file(VOICEPRINTS_PATH, "voiceprints")
         if vip_alert is not None:
             entry["vip_alert"] = bool(vip_alert)
         entry["updated_at"] = _now_iso()
         run_batch._atomic_write_json(VOICEPRINTS_PATH, db)
-        run_batch.refresh_index_md()
+        if previous_display != (speaker_profile.index_role(entry), bool(entry.get("vip_alert"))):
+            run_batch.refresh_index_md()
     return {
         "ok": True,
         "name": target,
         "tag": entry.get("tag", ""),
+        "version": library.version(entry),
+        **speaker_profile.fields(entry),
         "vip_alert": bool(entry.get("vip_alert")),
     }
 
@@ -1851,7 +1913,36 @@ def api_device_sync_start(mode: str = "ble") -> Dict[str, Any]:
     return {"ok": True, "job_id": jid, "mode": mode}
 
 
-def api_batch_start(latest_only: bool = False) -> Dict[str, Any]:
+def _import_repair(uid, row, state, file):
+    """仅复制用户选定的修复文件，保留损坏原件和以前的来源记录。"""
+    source = Path(file).expanduser()
+    if (row.get("status") != "failed" or not source.is_absolute() or source.is_symlink()
+            or not source.is_file() or source.suffix.lower() not in run_batch.AUDIO_EXTS):
+        raise ValueError("请选择本机修复后的音频文件")
+    new_id = run_batch._sha256(source)
+    if new_id in state["processed_files"] or source.stat().st_size == 0:
+        raise ValueError("此文件为空或曾经导入，请选择新的修复录音")
+    date = dt.datetime.fromisoformat(row["recording_start"])
+    folder = VAULT_ROOT / "archive_audio" / date.strftime("%Y-%m-%d")
+    folder.mkdir(parents=True, exist_ok=True)
+    audio = folder / (date.strftime("%H%M%S") + "_" + new_id[:12] + "_repaired" + source.suffix.lower())
+    recording_delete._checked(VAULT_ROOT / "archive_audio", audio)
+    with source.open("rb") as src, audio.open("xb") as dest:
+        shutil.copyfileobj(src, dest)
+    if run_batch._sha256(audio) != new_id:
+        raise OSError("文件复制期间内容发生变化，请重试")
+    state["processed_files"][new_id] = {
+        "filename": audio.name, "archived_path": str(audio.relative_to(VAULT_ROOT)),
+        "recording_start": row["recording_start"], "time_source": "user_repair",
+        "status": "in_progress", "repair_of": uid,
+    }
+    row.update(status="done", repaired_by=new_id)
+    row.pop("retry_at", None)
+    run_batch._atomic_write_json(STATE_PATH, state)
+    return new_id
+
+
+def api_batch_start(latest_only: bool = False, retry_uid="") -> Dict[str, Any]:
     jid = _register_job("local_mlx_batch", "正在启动本地离线 Qwen3-ASR 1.7B 转写与声纹分流…")
 
     def _worker():
@@ -1859,7 +1950,9 @@ def api_batch_start(latest_only: bool = False) -> Dict[str, Any]:
         if not py_bin.exists():
             py_bin = Path(sys.executable)
         cmd = [str(py_bin), str(VAULT_ROOT / "scripts" / "run_batch.py"), "--wait-lock-seconds", "30"]
-        if latest_only:
+        if retry_uid:
+            cmd.extend(["--retry-audio", retry_uid])
+        elif latest_only:
             cmd.append("--latest")
         env = {
             **os.environ,
@@ -1883,6 +1976,8 @@ def api_batch_start(latest_only: bool = False) -> Dict[str, Any]:
                 return
             cnt = int(parsed.get("files_processed") or 0)
             msg = f"本地离线转写完成（处理 {cnt} 条新音频）" if cnt > 0 else "已检查双端录音源：当前无新增待转写音频"
+            if parsed.get("failed_files"):
+                msg = "有录音未完成，原音已保留，可在全部会话中重试"
             _update_job(jid, status="done", percent=100, message=msg, result=parsed, finished_at=_now_iso())
         except Exception as exc:
             _update_job(jid, status="failed", error=str(exc), finished_at=_now_iso())
@@ -1924,6 +2019,16 @@ def _dispatch(method, p):
         return _review_action(p)
     if method == "dashboard.bootstrap":
         return api_dashboard_bootstrap()
+    if method == "recordings.recover":
+        if not _auto.radio.acquire(blocking=False):
+            raise RuntimeError("正在接收录音，请稍后重试")
+        try:
+            if _busy() or _auto.in_batch or get_sync_progress().get("active"):
+                raise RuntimeError("正在处理录音，请稍后重试")
+            recording_delete.resume(VAULT_ROOT)
+        finally:
+            _auto.radio.release()
+        return {"ok": True}
     if method in ("recordings.deletePreview", "recordings.delete"):
         if method == "recordings.deletePreview":
             return recording_delete.handle(VAULT_ROOT, p, commit=False)
@@ -1989,7 +2094,7 @@ def _dispatch(method, p):
             real_name=str(p.get("real_name") or ""),
             confirmed_consent=p.get("confirmed_consent") is True,
             mode=p.get("mode", "auto"), preview=p.get("preview"),
-            tag=p.get("tag"),
+            tag=p.get("tag"), role=p.get("role"), remark=p.get("remark"),
             vip_alert=p.get("vip_alert"),
         )
     if method == "speakers.ignoreAnonymous":
@@ -2006,8 +2111,9 @@ def _dispatch(method, p):
         )
     if method == "speakers.updateMeta":
         return api_speakers_update_meta(
+            version=p.get("version"),
             name=str(p.get("name") or ""),
-            tag=p.get("tag"),
+            tag=p.get("tag"), role=p.get("role"), remark=p.get("remark"),
             vip_alert=p.get("vip_alert"),
         )
     if method == "hotwords.get":
@@ -2048,6 +2154,21 @@ def _dispatch(method, p):
             autosync.power.save_reading(VAULT_ROOT, connection, _auto.options["history"])
             _auto.wake.set()
         return connection
+    if method == "organizer.preview":
+        return _organizer.preview()
+    if method == "organizer.dismissQuote":
+        path = _validate_episode_path(p.get("episode_filename", ""))
+        return _organizer.request(path, dict(p, confirmed=True, dismiss_quote=True))
+    if method in ("organizer.once", "sessions.reviewName", "sessions.separate"):
+        path = _validate_episode_path(p.get("episode_filename", ""))
+        if method == "organizer.once":
+            return _organizer.request(path, p)
+        if method == "sessions.reviewName":
+            result = followup.resolve(VAULT_ROOT, path, p, _load_settings(), _backup_config_file)
+        else:
+            result = followup.separate(VAULT_ROOT, path, p, _backup_config_file)
+        _organizer.wake.set()
+        return result
     if method == "organizer.set":
         return _organizer.configure(p)
     if method == "schedule.save":
@@ -2091,9 +2212,36 @@ def _dispatch(method, p):
     if method == "batch.start":
         if _auto.in_batch or _busy():
             raise RuntimeError("已有任务正在处理，请稍后再试")
-        return api_batch_start(latest_only=bool(p.get("latest_only", False)))
+        uid = ""
+        if p.get("retry"):
+            raw_key = str(p["retry"])
+            if not re.fullmatch(r"audio::[0-9a-f]{12}", raw_key):
+                raise ValueError("请选择已保留的原音")
+            with run_batch._batch_lock(wait_seconds=2):
+                state = run_batch._safe_read_state(STATE_PATH)
+                uid, row, raw = recording_delete._recording(VAULT_ROOT, raw_key, state)
+                if recording_delete._group(VAULT_ROOT, uid, row):
+                    raise ValueError("已有逐字稿，请刷新会话")
+                if p.get("replacement"):
+                    uid = _import_repair(uid, row, state, p["replacement"])
+                elif uid not in run_batch._safe_read_state(STATE_PATH).get("processed_files", {}):
+                    run_batch._atomic_write_json(STATE_PATH, state)
+        return api_batch_start(latest_only=bool(p.get("latest_only", False)), retry_uid=uid)
     if method == "jobs.get":
         return api_jobs_get(str(p.get("job_id") or ""))
+    if method == "obsidian.supplement":
+        with run_batch._batch_lock(wait_seconds=5):
+            data = api_recordings_list()
+            allowed = {key for item in data["items"] for key, status in item.get("exports", {}).items()
+                       if status in ("not_synced", "outdated")}
+            keys = p.get("keys")
+            if not isinstance(keys, list) or not keys or not set(keys).issubset(allowed):
+                raise ValueError("请选择仍缺少的文件")
+            settings = _load_settings()
+            result = run_batch.sync_outputs_to_obsidian_inbox(settings, selected=set(keys))
+            dest, ledger = _load_obsidian_ledger(settings)
+            result["remaining"] = [key for key in keys if _check_obsidian_key_status(dest, ledger, key) != "synced"]
+            return result
     if method == "obsidian.syncNow":
         with run_batch._batch_lock(wait_seconds=10.0):
             run_batch.refresh_daily_ramblings_md()
@@ -2128,6 +2276,10 @@ def serve_stdio() -> int:
     import logging
 
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    try:
+        recording_delete.resume(VAULT_ROOT)
+    except Exception:
+        logging.warning("上次删除操作尚未完成，请在全部会话中重试")
     threading.Thread(target=_review.loop, daemon=True, name="Voice review").start()
     _apple_check.resume()
     _auto.start()

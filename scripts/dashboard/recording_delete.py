@@ -28,10 +28,39 @@ def _checked(base: Path, path: Path) -> Path:
     return path
 
 
+def untracked(root, records, known=()):
+    """只读查找未被登记的归档文件，不扫描外部录音来源。"""
+    folder = root / "archive_audio"
+    if folder.is_symlink() or not folder.exists():
+        return {}
+    paths = {r.get("archived_path") for r in records.values()} | set(known)
+    found = {}
+    for path in folder.rglob("*"):
+        if (path.suffix.lower() not in run_batch.AUDIO_EXTS or path.name.startswith(".")
+                or path.is_symlink() or not path.is_file() or str(path.relative_to(root)) in paths):
+            continue
+        try:
+            uid = run_batch._sha256(_checked(folder, path))
+            if uid in records or uid in found:
+                continue
+            date, source = run_batch.resolve_recording_start(path)
+            found[uid] = {"status": "done", "archived_path": str(path.relative_to(root)),
+                          "recording_start": date.strftime("%Y-%m-%d %H:%M:%S"),
+                          "filename": path.name, "time_source": source}
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def _recording(root, key, state):
-    records = state.get("processed_files", {})
+    records = state.setdefault("processed_files", {})
     if re.fullmatch(r"audio::[0-9a-f]{12}", key):
         matches = [h for h in records if h.startswith(key[7:])]
+        if not matches:
+            extra = untracked(root, records)
+            matches = [h for h in extra if h.startswith(key[7:])]
+            if len(matches) == 1:
+                records[matches[0]] = extra[matches[0]]
     else:
         if not key or Path(key).name != key or not key.endswith(".md") or "\\" in key:
             raise ValueError("请选择已经导入的会话")
@@ -46,7 +75,7 @@ def _recording(root, key, state):
         raise ValueError("无法唯一确定原音，已取消删除")
     uid = matches[0]
     row = records[uid]
-    if row.get("status") != "done":
+    if row.get("status") not in ("done", "failed") or row.get("user_deleted"):
         raise ValueError("请等录音处理完成后再删除")
     raw = root / row["archived_path"]
     path = _checked(root / "archive_audio", raw)
@@ -159,31 +188,119 @@ def _snapshot(files):
     return result
 
 
-def _write_changes(edits, files):
-    """先在各自目录暂存文件，状态写入失败时原地恢复。"""
+def journal(root):
+    return root / "config/recording_deletion.json"
+
+
+def _validate_operation(root, operation):
+    device = credentials.get_notepin_dir()
+    directories = [root / p for p in ("archive_audio", "inbox", "episodes", "config/speaker_samples")]
+    directories += [device / p for p in ("recordings", "staging", "quarantine")]
+    configs = {root / "config" / name for name in ("state.json", "sessions.json", "pending_speakers.json",
+                                                    "voice_review.json", "organizer_jobs.json")}
+    configs.add(device / "device_state.json")
+    for edit in operation["edits"]:
+        path = Path(edit["path"])
+        if path not in configs or path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("删除记录位置已变化")
+    for item in operation["files"]:
+        path, temp = Path(item["path"]), Path(item["temp"])
+        folder = next((base for base in directories if path.is_relative_to(base)), None)
+        if (not folder or temp.parent != path.parent or
+                not re.fullmatch(r"\.[a-f0-9]{32}\.deleting-[a-f0-9]{32}", temp.name)):
+            raise ValueError("请核对上次删除范围")
+        _checked(folder, path)
+        _checked(folder, temp)
+        if temp.exists() and list(_snapshot([temp])[str(temp)]) != item["identity"]:
+            raise ValueError("待清理文件已变化，请先核对")
+        if operation["phase"] == "prepare" and path.exists() and temp.exists():
+            raise ValueError("原位置已有文件，请先核对")
+
+
+def recover(root):
+    """持有批处理锁时执行。提交前恢复原状，提交后只清理已核对的暂存文件。"""
+    path = journal(root)
+    if path.is_symlink():
+        raise ValueError("删除记录位置异常")
+    if not path.exists():
+        return
+    operation = run_batch._safe_read_state(path)
+    _validate_operation(root, operation)
+    if operation["phase"] == "prepare":
+        for item in reversed(operation["files"]):
+            temp = Path(item["temp"])
+            if temp.exists():
+                temp.rename(item["path"])
+            elif not Path(item["path"]).exists():
+                raise ValueError("原文件位置有变化，请核对")
+        for edit in reversed(operation["edits"]):
+            dest = Path(edit["path"])
+            data = run_batch._safe_read_state(dest)
+            if library.version(data) == edit["before"]:
+                continue
+            if library.version(data) != edit["after"]:
+                raise ValueError("删除期间资料已更新，已保留变更")
+            for key in edit["added"]:
+                data.pop(key, None)
+            data.update(edit["restore"])
+            if not edit["existed"] and not data:
+                dest.unlink(missing_ok=True)
+            else:
+                run_batch._atomic_write_json(dest, data)
+    elif operation["phase"] == "cleanup":
+        for item in operation["files"]:
+            Path(item["temp"]).unlink(missing_ok=True)
+    else:
+        raise ValueError("请检查上次删除记录")
+    path.unlink()
+
+
+def _write_changes(root, edits, files):
+    path = journal(root)
+    if path.exists() or path.is_symlink():
+        raise ValueError("请先完成上次删除操作")
+    operation = {"phase": "prepare", "files": [], "edits": []}
     suffix = ".deleting-" + uuid.uuid4().hex
-    staged, previous = [], {}
+    for src in dict.fromkeys(files):
+        temp = src.with_name("." + uuid.uuid4().hex + suffix)
+        operation["files"].append({"path": str(src), "temp": str(temp),
+                                   "identity": list(_snapshot([src])[str(src)])})
+    for dest, new in edits.items():
+        old = run_batch._safe_read_state(dest)
+        operation["edits"].append({
+            "path": str(dest), "existed": dest.exists(),
+            "before": library.version(old), "after": library.version(new),
+            "added": list(new.keys() - old.keys()),
+            "restore": {key: value for key, value in old.items() if key not in new or value != new[key]},
+        })
+    _validate_operation(root, operation)
+    run_batch._atomic_write_json(path, operation)
     try:
-        for path in files:
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("文件已变化，请重新确认")
-            temp = path.with_name("." + uuid.uuid4().hex + suffix)
-            path.rename(temp)
-            staged.append((path, temp))
-        for path, data in edits.items():
-            previous[path] = run_batch._safe_read_state(path) if path.exists() else None
-            run_batch._atomic_write_json(path, data)
+        for item in operation["files"]:
+            Path(item["path"]).rename(item["temp"])
+        for dest, data in edits.items():
+            run_batch._atomic_write_json(dest, data)
+        # 提交后无需再保留旧资料，重试只需要指定文件的位置和身份信息。
+        operation.update(phase="cleanup", edits=[])
+        run_batch._atomic_write_json(path, operation)
     except Exception:
-        for path, temp in reversed(staged):
-            temp.rename(path)
-        for path, content in reversed(list(previous.items())):
-            if content is None:
-                path.unlink(missing_ok=True)
-            elif not path.exists() or run_batch._safe_read_state(path) != content:
-                run_batch._atomic_write_json(path, content)
+        recover(root)
         raise
-    for path, temp in staged:
-        temp.unlink()
+    try:
+        recover(root)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def resume(root):
+    if not journal(root).exists():
+        return
+    with (root / "config/organizer_jobs.lock").open("a") as guard:
+        import fcntl
+        fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with run_batch._batch_lock(wait_seconds=2, recovery=True):
+            recover(root)
 
 
 _previews = {}
@@ -248,9 +365,10 @@ def handle(root, params, *, commit):
         state["processed_files"][uid] = {"status": "done", "user_deleted": True, "bytes": plan["bytes"],
                                         "purged_at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
         edits[root / "config/state.json"] = state
-        _write_changes(edits, files)
+        cleaned = _write_changes(root, edits, files)
+        pending = {"ok": False, "warning": True, "message": "删除尚未完成，请重试清理剩余文件"}
         if keep_text:
-            return {"ok": True, "message": "已删除整份原音，保留会话文字"}
+            return {"ok": True, "message": "已删除整份原音，保留会话文字"} if cleaned else pending
         try:
             for day in {obj["date"][:10] for obj in group.values() if obj["tier"] == "tier_3_personal_chat"}:
                 if not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day):
@@ -263,5 +381,8 @@ def handle(root, params, *, commit):
                             daily.unlink()
             run_batch.refresh_index_md()
         except Exception:
-            return {"ok": True, "warning": True, "message": "已删除原音和会话，待刷新本机索引"}
+            if cleaned:
+                return {"ok": True, "warning": True, "message": "已删除原音和会话，待刷新本机索引"}
+        if not cleaned:
+            return pending
         return {"ok": True, "message": "已删除整份原音和关联会话"}

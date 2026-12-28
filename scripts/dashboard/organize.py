@@ -17,7 +17,8 @@ from dashboard import library
 
 APP = Path.home() / "Library/Application Support/Voice Memory"
 MODELS = ("gemini-4-carbon-high", "gemini-4-neon-low", "gemini-4-neon-medium", "")
-DEFAULT = {"enabled": False, "knowledge": True, "model": MODELS[0], "apple": True}
+DEFAULT = {"enabled": False, "knowledge": True, "model": MODELS[0], "apple": True, "pin": True}
+SOURCES = {"openpin_notepin_s": "pin", "apple_voice_memos": "apple"}
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -159,7 +160,8 @@ def publish(settings, episode, meta, result):
     if target.is_symlink():
         raise OSError("请检查知识页位置")
     if target.exists():
-        if marker not in target.read_text():
+        existing = target.read_text()
+        if marker not in existing or any(_plain(k["quote"]) not in existing for k in result["insights"]):
             raise OSError("请检查同名知识页")
         return target.name
     # 标题来自已核对原话的首条经验。文件名不依赖生成内容。
@@ -209,30 +211,120 @@ class Organizer:
     def status(self):
         cfg = self.config()
         return {**{k: cfg[k] for k in DEFAULT}, "message": self.message if cfg["enabled"] else "已暂停",
-                "active": self.active}
+                "active": self.active, "revision": self.jobs.stat().st_mtime_ns if self.jobs.exists() else 0}
+
+    def _inventory(self):
+        data = {}
+        for path in (self.root / "episodes").glob("*.md"):
+            if path.is_symlink():
+                continue
+            meta, body = run_batch._parse_frontmatter(path)
+            source = SOURCES.get(run_batch._infer_meta_capture_source(meta))
+            if source and meta.get("tier") != "tier_4_ambient_delete" and self.parse(body):
+                data[path.name] = source
+        return data
+
+    def preview(self, inventory=None):
+        cfg = self.config()
+        if inventory is None:
+            inventory = self._inventory()
+        excluded = set(cfg.get("existing", []))
+        paused = cfg.get("paused", {})
+        result = {}
+        for key in SOURCES.values():
+            before = set(paused.get(key, inventory))
+            result[key] = sorted(name for name, src in inventory.items()
+                                 if src == key and name not in before and name not in excluded)
+        return {"sources": result, "version": library.version([cfg, result])}
 
     def configure(self, patch):
         with self.lock:
-            cfg = self.config()
-            for key, value in patch.items():
+            original = self.config()
+            cfg = dict(original)
+            options = dict(patch)
+            include = options.pop("include", [])
+            preview = options.pop("preview", None)
+            if not isinstance(include, list) or any(key not in SOURCES.values() for key in include):
+                raise ValueError("请选择要补处理的来源")
+            for key, value in options.items():
                 if key not in DEFAULT or type(value) is not type(DEFAULT[key]):
                     raise ValueError("请检查自动整理设置")
                 cfg[key] = value
             if cfg["model"] not in MODELS:
                 raise ValueError("请选择可用模型")
-            if cfg["enabled"] and "existing" not in cfg:
-                cfg["existing"] = [p.name for p in (self.root / "episodes").glob("*.md")]
+            switched = {k for k in SOURCES.values()
+                        if bool(original["enabled"] and original[k]) != bool(cfg["enabled"] and cfg[k])}
+            if switched:
+                inventory = self._inventory()
+                if include and preview != self.preview(inventory)["version"]:
+                    raise ValueError("录音列表已变化，请重新核对补处理范围")
+                paused = cfg.setdefault("paused", {})
+                if "existing" not in cfg:
+                    for key in SOURCES.values():
+                        if key not in switched:
+                            paused.setdefault(key, sorted(inventory))
+                excluded = set(cfg.get("existing", []))
+                for key in switched:
+                    if cfg["enabled"] and cfg[key]:
+                        before = set(paused.pop(key, []))
+                        if key not in include:
+                            excluded.update(name for name, source in inventory.items()
+                                            if source == key and name not in before)
+                    else:
+                        paused[key] = sorted(inventory)
+                cfg["existing"] = sorted(excluded)
             run_batch._atomic_write_json(self.path, cfg)
             self.wake.set()
         return self.status()
 
-    def allowed(self, source):
+    def allowed(self, source, name=""):
         cfg = self.config()
-        return cfg["enabled"] and (source == "openpin_notepin_s" or
-                                   (source == "apple_voice_memos" and cfg["apple"]))
+        return (cfg["enabled"] and cfg.get(SOURCES.get(source), False)
+                and name not in cfg.get("existing", []))
+
+    def request(self, path, params):
+        """单次许可只对应当前逐字稿。重新写入已核对的经验无需提交文字。"""
+        with self.jobs.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with run_batch._batch_lock(wait_seconds=2):
+                meta, body = run_batch._parse_frontmatter(path)
+                turns = self.parse(body)
+                if not turns or meta.get("duplicate_of_episode") or meta.get("tier") == "tier_4_ambient_delete":
+                    raise ValueError("请先选择有逐字稿的独立会话")
+                signature = library.version({"turns": turns})
+                if params.get("signature") != signature or params.get("confirmed") is not True:
+                    raise ValueError("请重新核对会话和处理范围")
+                jobs = run_batch._safe_read_state(self.jobs)
+                job = jobs.get(path.name, {})
+                if params.get("dismiss_quote"):
+                    if job.get("citations") != "review" or job.get("hash") != signature:
+                        raise ValueError("引文已变化，请刷新会话")
+                    job.update(citations="dismissed", unverified=[])
+                    if job.get("knowledge") == "review":
+                        job.update(knowledge="none", done=True)
+                    run_batch._atomic_write_json(self.jobs, jobs)
+                    return {"ok": True}
+                if params.get("publish_only"):
+                    if not self.config()["knowledge"]:
+                        raise ValueError("请先开启隐性知识写入")
+                    agent = library.load(self.root).get(path.name, {}).get("agent", {})
+                    if not agent.get("insights") or not all(
+                        any(k["quote"] in t["text"] for t in turns) for k in agent["insights"]
+                    ):
+                        raise ValueError("请先核对原话")
+                    job.update(saved=True, result=agent, publish_only=True, hash=signature)
+                else:
+                    job = {"once": signature, "hash": signature}
+                job.update(done=False, retry_at=0)
+                jobs[path.name] = job
+                run_batch._atomic_write_json(self.jobs, jobs)
+        self.wake.set()
+        return {"ok": True}
 
     def handle(self, path, meta, turns, jobs, job):
-        source = meta.get("capture_source")
+        source = run_batch._infer_meta_capture_source(meta)
+        def permitted():
+            return job.get("once") == job["hash"] or job.get("publish_only") or self.allowed(source, path.name)
         pieces = split_dialogue(turns)
         if not pieces:
             return
@@ -240,30 +332,41 @@ class Organizer:
         if "result" not in job:
             parts = job.setdefault("parts", [])
             for chunk in pieces[len(parts):]:
-                if not self.allowed(source) or self.closing:
+                if not permitted() or self.closing:
                     return
                 self.message = "正在整理主题与摘要"
                 parts.append(ask({"transcript": chunk}, self.config()["model"]))
                 run_batch._atomic_write_json(self.jobs, jobs)
-            if not self.allowed(source) or self.closing:
+            if not permitted() or self.closing:
                 return
             result = parts[0] if len(parts) == 1 else ask({"summaries": parts}, self.config()["model"])
-            result["insights"] = verify(result["insights"], turns)
+            candidates = result["insights"]
+            verified = verify(candidates, turns)
+            job["citations"] = ("none" if not candidates else
+                                "verified" if len(verified) == len(candidates) else "review")
+            job["unverified"] = [item["quote"][:160] for item in candidates if isinstance(item, dict)
+                                 and isinstance(item.get("quote"), str)
+                                 and item["quote"] not in {v["quote"] for v in verified}]
+            result = {**result, "insights": verified}
             job["result"] = result
             job.pop("parts", None)
             run_batch._atomic_write_json(self.jobs, jobs)
         result = job["result"]
-        if not self.allowed(source) or self.closing:
+        if not permitted() or self.closing:
             return
         current_meta, body = run_batch._parse_frontmatter(path)
         if current_meta.get("duplicate_of_episode") or current_meta.get("tier") == "tier_4_ambient_delete":
             return
         if turns != self.parse(body):
+            once = bool(job.get("once"))
             job.clear()
+            if once:
+                job.update(done=True, error="transcript_changed")
             return
         if not job.get("saved"):
             library.patch(self.root, path.name, result, [], self.backup, agent=True)
             job["saved"] = True
+            job["summary"] = "saved"
             run_batch._atomic_write_json(self.jobs, jobs)
         if current_meta.get("tier") == "tier_3_personal_chat" and not job.get("daily"):
             self.message = "正在同步语音笔记"
@@ -274,29 +377,42 @@ class Organizer:
                     raise OSError("等待语音笔记同步")
             job["daily"] = True
             run_batch._atomic_write_json(self.jobs, jobs)
-        if result["insights"] and self.config()["knowledge"]:
+        if not all(any(k["quote"] in t["text"] for t in turns) for k in result["insights"]):
+            job.update(knowledge="review", citations="review", done=False)
+            job.pop("publish_only", None)
+            return
+        if not result["insights"]:
+            job["knowledge"] = "review" if job.get("citations") == "review" else "none"
+        elif not self.config()["knowledge"]:
+            job["knowledge"] = "disabled"
+        else:
             self.message = "正在写入隐性知识"
             entry = library.load(self.root).get(path.name, {})
             result = {**result, **{k: entry[k] for k in ("title", "summary", "category") if k in entry}}
-            publish(settings, path, meta, result)
-        job.clear()
-        job["done"] = True
-        self.message = "已完成整理"
+            job["knowledge"] = "failed"
+            page = publish(settings, path, meta, result)
+            job.update(knowledge="written", page="tacit-knowledge/" + page)
+        for key in ("parts", "error", "retry_at", "attempt", "result", "once", "publish_only"):
+            job.pop(key, None)
+        job["done"] = job["knowledge"] in ("none", "written") and job.get("citations") != "review"
+        self.message = "引文待核对" if job.get("citations") == "review" else "已完成整理"
 
     def sweep(self):
         cfg = self.config()
-        if not cfg["enabled"]:
-            return
         with self.jobs.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            jobs = json.loads(self.jobs.read_text()) if self.jobs.exists() else {}
-            skip = set(cfg.get("existing", []))
+            jobs = run_batch._safe_read_state(self.jobs)
             pending = False
             for p in sorted((self.root / "episodes").glob("*.md")):
-                if p.is_symlink() or p.name in skip or self.closing:
+                if p.is_symlink() or self.closing:
                     continue
                 job = jobs.get(p.name, {})
-                if job.get("done"):
+                local = job.get("saved") and (job.get("publish_only") or
+                        job.get("knowledge") in ("disabled", "failed") and cfg["knowledge"] and cfg["enabled"])
+                waiting = job.get("knowledge") in ("disabled", "review", "written")
+                if (job.get("done") or waiting) and not local:
+                    continue
+                if not (job.get("once") or local) and (not cfg["enabled"] or p.name in cfg.get("existing", [])):
                     continue
                 if job.get("retry_at", 0) > time.time():
                     pending = True
@@ -304,25 +420,55 @@ class Organizer:
                 try:
                     with run_batch._batch_lock(wait_seconds=1):
                         meta, body = run_batch._parse_frontmatter(p)
-                        if (not self.allowed(meta.get("capture_source")) or meta.get("duplicate_of_episode")
-                                or meta.get("tier") == "tier_4_ambient_delete"):
+                        if meta.get("duplicate_of_episode") or meta.get("tier") == "tier_4_ambient_delete":
                             continue
                         turns = self.parse(body)
-                    if not turns:
-                        continue
-                    signature = library.version({"turns": turns})
-                    if job.get("hash") != signature:
-                        job = {"hash": signature}
+                        if not turns:
+                            continue
+                        signature = library.version({"turns": turns})
+                        if local:
+                            entry = library.load(self.root).get(p.name, {})
+                            agent = entry.get("agent", {})
+                            if not agent.get("insights") or entry.get("speaker_review"):
+                                continue
+                            if not all(any(k["quote"] in t["text"] for t in turns) for k in agent["insights"]):
+                                job.update(knowledge="review", citations="review", done=True)
+                                job.pop("publish_only", None)
+                                run_batch._atomic_write_json(self.jobs, jobs)
+                                continue
+                            job.update(publish_only=True, result=agent, hash=signature)
+                        elif job.get("once") != signature:
+                            if job.get("once"):
+                                jobs[p.name] = {"done": True, "error": "transcript_changed"}
+                                run_batch._atomic_write_json(self.jobs, jobs)
+                                continue
+                            if not self.allowed(run_batch._infer_meta_capture_source(meta), p.name):
+                                continue
+                            if job.get("hash") != signature:
+                                job = {"hash": signature}
+                            if job.get("result") is None:
+                                entry = library.load(self.root).get(p.name, {})
+                                agent = entry.get("agent", {})
+                                if entry.get("speaker_review"):
+                                    continue
+                                if (all(agent.get(k) for k in ("summary", "title", "category"))
+                                        and "insights" in agent and not job.get("parts")):
+                                    job.update(result=agent, saved=True, summary="saved",
+                                               citations="verified" if agent["insights"] else "none")
                     jobs[p.name] = job
                     self.active = p.name
                     self.handle(p, meta, turns, jobs, job)
                 except Exception as exc:
                     if not self.active:
                         continue
-                    job["attempt"] = job.get("attempt", 0) + 1
-                    job["retry_at"] = time.time() + min(3600, 60 * 2 ** min(6, job["attempt"]-1))
+                    if job.get("once") and not job.get("result"):
+                        job.update(done=True, summary="failed")
+                        job.pop("once", None)
+                    else:
+                        job["attempt"] = job.get("attempt", 0) + 1
+                        job["retry_at"] = time.time() + min(3600, 60 * 2 ** min(6, job["attempt"]-1))
+                        pending = True
                     job["error"] = type(exc).__name__
-                    pending = True
                 finally:
                     if self.active:
                         self.active = ""

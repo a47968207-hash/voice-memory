@@ -174,6 +174,8 @@
     $("autoLabel").textContent=mode+" · 录完即转写";
     $("autoHint").textContent=a.enabled?(quick?"保持蓝牙连接，频繁检查录音状态。":"监听胶囊按键通知，录完后通过蓝牙接收并处理。"):state.system?.schedule?.enabled?"目前仅在设定时间自动同步。":"已关闭自动接收，可手动同步。";
     $("networkHint").textContent=state.system?.schedule?.enabled?"蓝牙补取遗漏录音，同时检查 Apple 本地录音，自动去重。":"定时任务已关闭。";
+    if(a.transfer_ready)$("networkHint").textContent+=" 已接收的录音等待转写。";
+    if(a.transfer_pending)$("networkHint").textContent+=" 有录音未传完，下次连接时补取。";
     $("phonePause").textContent=a.phone_until?"恢复 Mac 接收 · "+new Date(a.phone_until*1000).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})+" 自动结束":"暂停 Mac 连接 10 分钟";
     if(a.phone_until)$("autoHint").textContent="已为 iPhone 暂停连接，在 Apple 查找设置中可提前恢复。";
     const conflict=!!a.pairing_conflict&&!state.device?.connected&&!a.phone_until;
@@ -233,9 +235,23 @@
   const keyOf=x=>x.episode_filename||x.id;
   const sourceName=x=>({apple_voice_memos:"语音备忘录",openpin_notepin_s:"NotePin S"})[x.source]||"本地导入";
   const hasLinks=x=>!!x.insights?.length || !!x.note || Object.keys(x.links||{}).length>0;
-  const stored=x=>x.raw_audio_exists && x.item_type!=="unimported_source" ? "已留存" : x.item_type==="unimported_source"?"待导入":"原音缺失";
-  const status=x=>x.episode_filename&&x.episode_filename===state.organizer?.active?"整理中":x.has_summary?"已整理":x.transcribe_status==="done" ? (x.turns_count?"已转写":"无文字") :
-    x.transcribe_status==="skipped" ? "已留存" : x.transcribe_status==="in_progress"?"待恢复":"待转写";
+  const stored=x=>x.user_deleted?"原音已删除":x.raw_audio_exists && x.item_type!=="unimported_source" ? "已留存" : x.item_type==="unimported_source"?"待导入":"原音缺失";
+  const knowledgeText={available:"已有经验，尚未写入",none:"没有可提取的经验",review:"引文待核对",disabled:"未开启知识写入",
+    written:"隐性知识已写入",failed:"知识写入失败",missing:"未找到知识页"};
+  const needsReview=x=>x.speaker_review?.length||x.transcribe_status==="failed"||x.progress?.citations==="review"||
+    x.progress?.error||["failed","missing"].includes(x.progress?.knowledge);
+  function status(x){
+    if(x.transcribe_status==="failed")return "转写失败";
+    if(x.episode_filename&&x.episode_filename===state.organizer?.active)return "整理中";
+    if(x.duplicate_of_episode)return "备用录音";
+    if(x.speaker_review?.length)return "姓名待核对";
+    if(x.progress?.citations==="review")return "引文待核对";
+    if(x.progress?.knowledge==="failed"||x.progress?.knowledge==="missing")return "知识待写入";
+    if(x.progress?.error)return "整理未完成";
+    if(x.has_summary)return x.progress?.knowledge==="written"?"已写入知识库":"已有摘要";
+    if(x.transcribe_status==="done")return x.turns_count?"已转写":"无文字";
+    return x.transcribe_status==="skipped"?"已留存":x.transcribe_status==="in_progress"?"待恢复":"待转写";
+  }
   const start=x=>Number(x.raw_offset_start_sec)||0;
   const duration=x=>Math.max(0,Math.min(x.raw_offset_end_sec||Infinity,x.raw_audio_duration_sec||Infinity)-start(x));
   function lengthOf(x){return Number.isFinite(duration(x))?duration(x):x.speech_seconds||0;}
@@ -274,7 +290,7 @@
     return state.recordings.filter(x=>{
       if((state.category && state.category!==x.category)||(source && x.source!==source))return false;
       if((from && x.date<from)||(to && x.date>to))return false;
-      if(filter && !({pending:["pending","in_progress"].includes(x.transcribe_status),done:x.transcribe_status==="done"&&x.turns_count,
+      if(filter && !({attention:needsReview(x),pending:["pending","in_progress","failed"].includes(x.transcribe_status),done:x.transcribe_status==="done"&&x.turns_count,
         todo:x.turns_count&&!x.has_summary, linked:hasLinks(x),unlinked:!hasLinks(x),kept:stored(x)==="已留存"})[filter])return false;
       return !q||[x.title,x.summary,x.note,x.search_text,...(x.speakers||[])].some(v=>v?.toLowerCase().includes(q));
     });
@@ -306,7 +322,7 @@
       const excerpt=q&&idx>=0 ? (idx>10?"…":"")+x.search_text.slice(Math.max(0,idx-10),idx+38) : "";
       const head=day!==x.date?`<div class="day">${esc(dateLabel(x.date))}</div>`:"";
       day=x.date;
-      const canDelete=!!x.raw_audio_exists&&(x.episode_filename||x.item_type==="processed_audio_only"&&x.transcribe_status==="skipped");
+      const canDelete=!!x.raw_audio_exists&&(x.episode_filename||x.item_type==="processed_audio_only"&&["skipped","failed"].includes(x.transcribe_status));
       return head+`<div class="recordRow"><button class="record ${keyOf(x)===state.selected?"selected":""}" data-record="${esc(keyOf(x))}">
         <div class="record-title">${mark(x.title,q)}</div>
         ${excerpt?`<div class="excerpt">${mark(excerpt,q)}</div>`:""}
@@ -328,8 +344,14 @@
     $("readerMain").innerHTML='<div class="empty-state">正在读取会话…</div>';
     if(!item.episode_filename){
       $("readerMain").innerHTML=`<div class="hero"><h2>${esc(item.title)}</h2><p>${esc(item.wall_start)} · ${sourceName(item)} · ${stored(item)} · ${fmtBytes(item.raw_audio_bytes)}</p>
-      <div class="flex">${item.raw_audio_exists&&item.raw_audio_rel?`<button class="btn" data-play-ep="" data-raw="${esc(item.raw_audio_rel)}" data-play-title="${esc(item.title)}">回听原音</button>`:""}
-      ${item.transcribe_status!=="skipped"?'<button class="btn primary" data-trigger-batch>转写新录音</button>':""}</div></div>`;
+      ${item.transcribe_status==="failed"?`<div class="followup"><span>${({decode:"原音解码失败",archive:"归档失败",save:"保存转写结果失败"})[item.failure_stage]||"转写失败"} · 已尝试 ${Number(item.attempts)} 次</span>
+        <p>${item.retry_at?"下次重试 "+esc(new Date(item.retry_at*1000).toLocaleString("zh-CN")):"可手动重试"}</p></div>`:""}
+      <div class="flex wrap rawControls">${item.raw_audio_exists&&item.raw_audio_rel?`<button class="btn" data-play-ep="" data-raw="${esc(item.raw_audio_rel)}" data-play-title="${esc(item.title)}">回听原音</button>`:""}
+      ${item.item_type==="processed_audio_only"&&["skipped","failed"].includes(item.transcribe_status)?
+        `<button class="btn primary" data-retry-raw="${esc(key)}">重新转写</button>
+        ${item.transcribe_status==="failed"?`<button class="btn" data-repair="${esc(key)}">换用修复文件</button>`:""}
+        <button class="btn text danger" data-erase="${esc(key)}">删除整份原音</button>`:
+        '<button class="btn primary" data-trigger-batch>转写新录音</button>'}</div></div>`;
       return;
     }
     try{
@@ -396,7 +418,7 @@
     $("linkTab").classList.toggle("current",tab==="links");
     box.scrollTop=0;
     if(tab==="links"){
-      box.innerHTML=`${(x.insights||[]).map(k=>`<div class="summary"><h3>${esc(k.situation)}</h3><p>${esc(k.lesson)} ${esc(k.boundary)}</p><small>${esc(k.time)}　${esc(k.quote)}</small></div>`).join("")}<div class="rowHeading"><h3>个人心得</h3><button id="editNote" class="btn text">${x.note?"编辑":"添加"}</button></div>
+      box.innerHTML=`${progressPanel(x,true)}${(x.insights||[]).map(k=>`<div class="summary"><h3>${esc(k.situation)}</h3><p>${esc(k.lesson)} ${esc(k.boundary)}</p><button class="btn text" data-original="${esc(k.time)}">查看原话 · ${esc(k.time)}</button><small>${esc(k.quote)}</small></div>`).join("")}<div class="rowHeading"><h3>个人心得</h3><button id="editNote" class="btn text">${x.note?"编辑":"添加"}</button></div>
         <div class="prose">${x.note?mark(x.note,q):"还没有记录心得。"}</div>
         <div class="rowHeading"><h3>知识库</h3><button class="btn text" id="associate">${icon("link")}管理关联</button></div>
         ${state.docs.filter(d=>x.links[d.key]).map(d=>`<button class="linked" data-doc="${esc(d.key)}"><span>${esc(d.title)}</span><small>${esc(d.kind)} · ${esc(x.links[d.key])}</small>${icon("arrow")}</button>`).join("")||'<p>可以关联已有的隐性知识、会议纪要或专题。</p>'}`;
@@ -405,7 +427,7 @@
       return;
     }
     const summary=x.summary||x.excerpt||"";
-    box.innerHTML=`<div class="summary">
+    box.innerHTML=`${progressPanel(x,false)}<div class="summary">
       <div class="flex between"><h3>${icon("note")}${x.summary?"会话摘要":x.excerpt?"原文摘录":"会话摘要"}</h3>
       <button class="btn text" id="editSummary">${summary?"编辑":"添加"}</button></div>
       <div class="prose">${mark(summary,q)||"还没有摘要"}</div></div>
@@ -489,11 +511,93 @@
     if($("eraseText"))$("eraseText").onchange();
     $("modalForm").querySelector(".end [data-dismiss]").focus();
   }
+  const fileType=k=>({transcripts:"逐字稿",meetings:"纪要",ramblings:"每日笔记"})[k.split("/")[0]]||"资料";
+  function progressPanel(x,full){
+    const current=x.progress||{}, knowledge=current.knowledge;
+    let html="";
+    if(x.duplicate_of_episode)return `<div class="followup neutral">本场已列为双设备备份<button class="btn text" data-separate>取消关联</button></div>`;
+    if(x.speaker_review?.length)html+='<div class="followup">发言姓名已纠正，相关资料待核对<button class="btn text" data-review-name>查看修改建议</button></div>';
+    if(current.citations==="review")html+=`<div class="followup">有引文未在原话中找到，已排除
+      <button class="btn text" data-review-quote>核对引文</button></div>`;
+    if(["missing","failed","disabled","available"].includes(knowledge)){
+      html+=`<div class="followup">${knowledgeText[knowledge]}
+        ${state.organizer.knowledge?'<button class="btn text" data-republish>只补写知识页</button>':'<small>可在「更多」中开启</small>'}</div>`;
+    }else if(full&&knowledgeText[knowledge]){
+      html+=`<div class="followup neutral">${knowledgeText[knowledge]}
+        ${knowledge==="written"?`<button class="btn text" data-doc="${esc(current.page)}">打开知识页</button>`:""}</div>`;
+    }
+    if(!x.has_summary&&x.turns_count&&!state.organizer.active&&x.tier!=="tier_4_ambient_delete")
+      html+=`<div class="followup neutral">${current.error?"上次整理未完成":"可以单独整理这场会话"}<button class="btn text" data-once>仅整理本场</button></div>`;
+    return html;
+  }
+  function organizeOnce(x,local){
+    modal(local?"补写隐性知识":"仅整理本场会话",
+      local?"<p>复用已核对的经验和摘要，不调用模型。现有知识页不会被覆盖。</p>":
+      `<p>将「${esc(x.title)}」的逐字稿文字交给 Antigravity。仅授权本场，保留手动编辑的内容。原音与声纹留在本机。</p>`,
+      async()=>{
+        await rpc("organizer.once",{episode_filename:x.episode_filename,signature:x.signature,confirmed:true,publish_only:local});
+        toast(local?"已安排补写":"已安排本场整理");
+        await reloadLibrary();
+      },local?"确认补写":"授权本场并整理");
+  }
+  function reviewName(x){
+    const r=x.speaker_review[0];
+    modal("核对发言人和相关资料",`<p>${esc(r.time)}　${esc(r.old)} → ${esc(r.new)}</p>
+      ${r.after?`<div class="reviewDiff"><small>原摘要</small><p>${esc(r.before)}</p><small>建议修改为</small><p>${esc(r.after)}</p></div>`:""}
+      ${r.pages.length?"<p>确认后，会在关联知识页末尾追加这条姓名更正，保留原文和批注。</p>":""}
+      ${!r.after&&!r.pages.length?"<p>已更新引用发言的姓名，原话不变。请核对关联经验。</p>":
+      '<div class="checks"><label><input type="checkbox" id="applyChange">采用以上建议</label></div>'}`,async()=>{
+      await rpc("sessions.reviewName",{episode_filename:x.episode_filename,version:x.version,action:$("applyChange")?.checked?"apply":"keep"});
+      await reloadLibrary();
+    },"完成核对");
+  }
+  async function previewNotes(){
+    const data=await rpc("recordings.list");
+    const unique=new Map();
+    for(const x of data.items)for(const [key,v] of Object.entries(x.exports||{}))
+      if(!unique.has(key))unique.set(key,{key,v,date:x.date,title:fileType(key)==="每日笔记"?x.date:x.title});
+    const missing=[...unique.values()].filter(x=>["not_synced","outdated"].includes(x.v));
+    const differences=data.summary?.archive_differences||[];
+    const preserved=[...unique.values()].filter(x=>["handwritten_preserved","conflict_pending_merge"].includes(x.v)).length;
+    modal("核对历史资料",`<p>可补充 ${missing.length} 份资料，保留 ${preserved} 份有批注或待合并的文件。只同步勾选项。现有文件有更新时会单独标明。</p>
+      <div class="auditRows">${missing.map(x=>`<label><input type="checkbox" value="${esc(x.key)}"><span>${esc(x.title)}<small>${esc(x.date)} · ${fileType(x.key)}${x.v==="outdated"?" · 有新版":""}</small></span></label>`).join("")}</div>
+      ${differences.map(row=>`<p>${esc(row.date)} 的会话数量与历史记录不同，记录为 ${row.expected} 场，现有 ${row.actual} 场。保留原始记录。</p>`).join("")}
+      <details><summary>查看各类资料的状态</summary><div class="auditRows">${[...unique.values()].map(x=>`<p>${esc(x.title)} · ${fileType(x.key)} · ${({disabled:"已关闭",not_synced:"待补充",outdated:"有新版",synced:"已同步",conflict_pending_merge:"待合并",handwritten_preserved:"已保留批注"})[x.v]}</p>`).join("")}</div></details>`,missing.length?async()=>{
+        const keys=Array.from($("modalForm").querySelectorAll("input:checked"),el=>el.value);
+        if(!keys.length)throw Error("请先勾选要补充的资料");
+        const result=await rpc("obsidian.supplement",{keys});
+        await reloadLibrary();
+        if(result.remaining.length)throw Error("仍有资料未能补充，请重新核对本机文件和笔记目录");
+        toast("已补充所选资料");
+      }:null,"补充所选资料");
+  }
+  async function changeOrganizer(key,value){
+    const change={[key]:value},config={...state.organizer,...change};
+    const set=async patch=>{
+      state.organizer=await rpc("organizer.set",patch);
+      showOrganization();
+      toast("已更新自动整理设置");
+    };
+    if(!value||!config.enabled||!["enabled","pin","apple"].includes(key))return set(change);
+    const list=await rpc("organizer.preview");
+    const groups=Object.entries(list.sources).filter(([k,names])=>names.length&&config[k]!==false&&(key==="enabled"||key===k));
+    if(!groups.length)return set(change);
+    modal("恢复自动整理",`<p>默认只提交今后新增的会话。勾选来源后，该来源暂停期间的逐字稿也会交给 Antigravity。</p>
+      <div class="checks">${groups.map(([k,names])=>`<label><input type="checkbox" value="${k}">补处理 ${k==="pin"?"NotePin":"Apple"} 的 ${names.length} 场会话</label>
+      <details><summary>查看会话</summary>${names.map(name=>`<p>${esc(state.recordings.find(x=>x.episode_filename===name)?.title||name)}</p>`).join("")}</details>`).join("")}</div>`,
+      ()=>set({...change,preview:list.version,include:Array.from($("modalForm").querySelectorAll("input:checked"),el=>el.value)}),"按所选范围开启");
+  }
+  async function retryRecording(key,replacement){
+    if(state.activeJobId)throw Error("已有任务正在处理");
+    const res=await rpc("batch.start",{retry:key,...(replacement?{replacement}:{})});
+    startJobMonitor(res.job_id,"正在重新转写本机原音…");
+  }
   function sessionMore(x){
-    const sync={disabled:"同步已关闭",synced:"已同步",not_synced:"待同步",handwritten_preserved:"已保留批注",conflict_pending_merge:"待合并",local_only:"仅本机",duplicate_backup:"备用录音"};
-    modal("会话文件",`<div class="kv">${kv([["原音",stored(x)],["原始文件",fmtBytes(x.raw_audio_bytes)],["Obsidian",sync[x.obsidian_status]||"暂无记录"]])}</div>
+    const sync={disabled:"同步已关闭",synced:"已同步",not_synced:"待同步",outdated:"有新版",handwritten_preserved:"已保留批注",conflict_pending_merge:"待合并",local_only:"仅本机",duplicate_backup:"备用录音"};
+    modal("会话文件",`<div class="kv">${kv([["原音",stored(x)],["原始文件",fmtBytes(x.raw_audio_bytes)],["Obsidian",sync[x.obsidian_status]||"暂无记录"],...Object.entries(x.exports||{}).map(([k,v])=>[fileType(k),sync[v]||v])])}</div>
       <div class="flex"><button class="btn" type="button" data-reveal-rel="episodes/${esc(x.episode_filename)}">${icon("file")}定位逐字稿</button>
       ${x.raw_audio_exists?`<button class="btn" type="button" data-reveal-rel="${esc(x.raw_audio_rel)}">定位原音</button>`:""}</div>
+      ${x.turns_count&&!x.duplicate_of_episode&&x.tier!=="tier_4_ambient_delete"?`<button type="button" class="btn text" data-once>${x.has_summary?"用 Antigravity 重新整理本场":"仅整理本场"}</button>`:""}
       ${x.raw_audio_exists?`<button type="button" class="btn danger eraseMore" data-erase="${esc(x.episode_filename)}">${icon("trash")}删除整份原音</button>`:""}`);
   }
   const isCurrentAudio=()=>state.currentEpisode&&state.currentEpisode.episode_filename===state.audioState.episode_filename&&(state.audioState.playing||state.audioState.paused);
@@ -752,19 +856,29 @@
     const me=state.speakers.self_display_name;
     const names=[me,...state.speakers.enrolled_speakers.filter(s=>!s.is_self).map(s=>s.name)];
     const known=turn!==null;
+    const proposed=a.profile_suggestion || {};
     modal(known?"纠正说话人":"确认说话人",`<p>${esc(a.placeholder)}　·　${esc(a.sample_wall_time)}<br>${esc(a.sample_text)}</p>
       <label>这是谁<select id="who">${names.map((n,i)=>`<option value="${i}">${i?esc(n):"我 · "+esc(n)}</option>`).join("")}
       <option value="new">其他人，输入姓名…</option></select></label>
       <label id="newNameRow">姓名<input id="newPerson" maxlength="32" placeholder="输入新姓名"></label>
       ${known?'<label>修改范围<select id="scope"><option value="one">仅这句发言</option><option value="all">本次会话中的同名发言</option></select></label>':
       `<div class="checks"><label><input id="learn" type="checkbox" ${a.raw_audio_exists?"":"disabled"}><span id="learnText">用试听片段补充已有声纹</span></label>
-      <label id="consentRow"><input id="consent" type="checkbox">已征得本人同意保存声纹</label></div>`}
+      <label id="consentRow"><input id="consent" type="checkbox">已征得本人同意保存声纹</label></div>
+      <div id="newVoiceFields" class="hidden">
+        <small>根据本次会话自动填写。可以直接修改，也可以登记后再核对。</small>
+        <label>角色职能<input id="newRole" maxlength="64" value="${esc(proposed.role || "")}" placeholder="待确认"></label>
+        <label>备注<textarea id="newRemark" rows="2" maxlength="500" placeholder="添加备注">${esc(proposed.remark || "")}</textarea></label>
+      </div>`}
       <small>${known?"只更新发言标签，保留现有声纹。":"默认只标注本次会话中该说话人的发言。补充声纹需至少 4 秒清晰人声。"}</small>`,
       async()=>{
         const value=$("who").value,isNew=value==="new",name=isNew?$("newPerson").value.trim():names[Number(value)];
         if(!name)throw Error("请填写姓名");
         const params={episode_filename:a.episode_filename,placeholder:a.placeholder,real_name:name};
         if(!known&&$("learn").checked){
+          if(isNew){
+            if($("newRole").value!==(proposed.role||""))params.role=$("newRole").value;
+            if($("newRemark").value!==(proposed.remark||""))params.remark=$("newRemark").value;
+          }
           await rpc("speakers.enrollFromEpisode",{...params,confirmed_consent:$("consent").checked,mode:isNew?"new":"existing",preview:a.sample_offset_sec});
           toast(isNew?"已登记新声纹":"已补充原档案的声纹");
         }else{
@@ -776,7 +890,8 @@
     const update=()=>{
       const v=$("who").value;show("newNameRow",v==="new");
       if(!known){$("learnText").textContent=v==="new"?"登记为新声纹":"用试听片段补充已有声纹";
-        show("consentRow",v!=="0"&&$("learn").checked);}
+        show("consentRow",v!=="0"&&$("learn").checked);
+        show("newVoiceFields",v==="new"&&$("learn").checked);}
     };
     $("who").onchange=()=>{if(!known){$("consent").checked=false;$("learn").checked=false;}update();};
     if(!known&&a.suggestion&&names.includes(a.suggestion))$("who").value=String(names.indexOf(a.suggestion));
@@ -808,6 +923,7 @@
   function showOrganization(){
     const a=state.organizer;
     if(!a)return;
+    $("pinOn").checked=a.pin!==false;
     $("organizeOn").checked=a.enabled;$("knowledgeOn").checked=a.knowledge;$("appleOn").checked=a.apple;
     $("aiModel").value=a.model;
     $("organizerState").textContent=a.message;
@@ -815,6 +931,10 @@
     if(a.active&&!state.auto.transcribing)$("activity").textContent=a.message;
   }
   function bindExtras(){
+    $("previewNotes").onclick=safe(previewNotes);
+    $("recoverDelete").onclick=safe(async()=>{
+      await rpc("recordings.recover");await reloadAll(false);toast("已完成上次删除操作的核对");
+    });
     $("appleVerify").onclick=safe(async()=>{
       $("appleVerify").disabled=true;
       try{state.appleCheck=await rpc("apple.verify");}finally{renderAppleCheck();}
@@ -843,9 +963,9 @@
       });
     }
     $("scheduleOn").onchange=safe(async e=>{try{await schedule(e.target.checked,state.system.schedule.times);}finally{renderSchedule();}});
-    for(const [key,id] of Object.entries({enabled:"organizeOn",model:"aiModel",knowledge:"knowledgeOn",apple:"appleOn"})){
+    for(const [key,id] of Object.entries({enabled:"organizeOn",model:"aiModel",knowledge:"knowledgeOn",apple:"appleOn",pin:"pinOn"})){
       $(id).onchange=safe(async e=>{
-        try{state.organizer=await rpc("organizer.set",{[key]:key==="model"?e.target.value:e.target.checked});toast("已更新自动整理设置");}
+        try{await changeOrganizer(key,key==="model"?e.target.value:e.target.checked);}
         finally{showOrganization();}
       });
     }
@@ -915,6 +1035,24 @@
     document.body.addEventListener("click",safe(async e=>{
       const b=e.target.closest("button");if(!b)return;
       const d=b.dataset,x=state.currentEpisode;
+      if(d.retryRaw)await retryRecording(d.retryRaw);
+      if(d.repair)modal("换用修复后的录音",`<p>保留损坏原件，将修复后的文件作为新的本地录音转写。提交模型前需单独授权。</p><label>本机音频文件的完整路径<input required id="fixedAudio" placeholder="/Users/…/录音.m4a"></label>`,
+        ()=>retryRecording(d.repair,$("fixedAudio").value.trim()),"导入并转写");
+      if(d.separate!=null)modal("取消备用录音关联","<p>这份录音将独立显示，并按当前授权范围进行整理。两份原音都会保留。</p>",async()=>{
+        await rpc("sessions.separate",{episode_filename:x.episode_filename,primary:x.duplicate_of_episode});
+        await reloadLibrary();
+      },"取消关联");
+      if(d.reviewName!=null)reviewName(x);
+      if(d.reviewQuote!=null)modal("核对引文",`<p>这些内容没有写入知识页。请对照逐字稿核实，也可重新授权本场整理。</p>
+        ${(x.progress.unverified||[]).map(q=>`<p class="reviewDiff">${esc(q)}</p>`).join("")}
+        <button class="btn text" type="button" data-once>重新整理本场</button>`,async()=>{
+          await rpc("organizer.dismissQuote",{episode_filename:x.episode_filename,signature:x.signature});await reloadLibrary();
+        },"忽略未核实的引文");
+      if(d.once!=null||d.republish!=null)organizeOnce(x,d.republish!=null);
+      if(d.original){
+        const i=x.turns.findIndex(t=>t.wall_time===d.original);
+        if(i>=0){$("textTab").click();const row=$("readerTurnsList").children[i];row.scrollIntoView({block:"center"});row.classList.add("cited");}
+      }
       if(d.erase)await eraseRecording(d.erase);
       if(d.record)await openSession(d.record);
       if(d.doc){
@@ -941,6 +1079,7 @@
   }
   async function reloadLibrary(data){
     const a=data||await rpc("recordings.list");
+    show("cleanupNotice",!!a.summary?.cleanup_pending);
     state.recordings=a.items;state.docs=a.documents;
     renderOverview(true);renderDocs();
   }
@@ -960,11 +1099,11 @@
         const {auto,device,organizer,apple_check,review}=await rpc("auto.get");
         state.appleCheck=apple_check;
         const voicesChanged=review&&(review.revision!==state.speakers.review?.revision||review.state!==state.speakers.review?.state);
-        const changed=auto.change!==state.auto.change||state.organizer?.active!==organizer?.active;
+        const changed=auto.change!==state.auto.change||state.organizer?.active!==organizer?.active||state.organizer?.revision!==organizer?.revision;
         state.organizer=organizer;
         state.auto=auto;state.device=device;renderDeviceSummary();
         if(changed)await reloadLibrary();
-        if((changed||voicesChanged)&&!document.querySelector("#panel-speakers input:focus")){
+        if((changed||voicesChanged)&&!document.querySelector("#panel-speakers :is(input,textarea):focus")){
           state.speakers=await rpc("speakers.list");renderSpeakers();
         }
       }catch(e){$("devMetaText").textContent="等待重新连接";}
@@ -1010,6 +1149,64 @@
       },save?"确认补充":"确认忽略");
   }
 
+  const profileEdits = new Map();
+  function profileValues(row) {
+    return {
+      name: row.dataset.person,
+      version: row.dataset.version || undefined,
+      role: row.querySelector("[data-spk-role]").value,
+      remark: row.querySelector("[data-spk-remark]").value,
+      vip_alert: row.querySelector("[data-spk-vip-chk]").checked,
+    };
+  }
+
+  function renderProfiles(enrolled) {
+    const wrap = $("enrolledSpeakersWrap");
+    for (const name of profileEdits.keys()) {
+      if (!enrolled.some(s => s.name === name)) profileEdits.delete(name);
+    }
+    if (!enrolled.length) {
+      wrap.innerHTML = '<div class="empty-state">尚未录入熟人声纹。</div>';
+      return;
+    }
+    const rows = enrolled.map(person => {
+      const name = esc(person.name);
+      const edits = profileEdits.get(person.name);
+      const fields = edits || person;
+      const conflict = edits && edits.version !== person.version;
+      const badge = conflict ? "已更新" : edits ? "未保存" : person.profile_pending ? "待核对" : "";
+      const action = !edits && person.profile_pending ? "确认" : "保存";
+      return `<tr data-person="${name}" data-version="${esc(fields.version || "")}">
+        <td><strong>${name}</strong>
+          ${person.is_self ? '<small class="profileSelf">本人</small>' : ""}
+          <small class="profileStatus">${badge}</small></td>
+        <td><input class="input" type="text" data-spk-role maxlength="64" aria-label="${name}的角色职能"
+             placeholder="待确认" value="${esc(fields.role || "")}"></td>
+        <td><textarea class="input" rows="1" maxlength="500" data-spk-remark aria-label="${name}的备注"
+             placeholder="添加备注">${esc(fields.remark || "")}</textarea></td>
+        <td><input type="checkbox" ${fields.vip_alert ? "checked" : ""} data-spk-vip-chk aria-label="重点标记${name}"></td>
+        <td><div class="profileActions">
+          ${conflict ? `<button class="btn btn-xs text" data-reset-profile="${name}" title="放弃此行修改，显示最新资料">重新载入</button>` :
+            `<button class="btn btn-xs text" data-save-spk-meta="${name}">${action}</button>`}
+          <button class="btn btn-xs" data-manage-voice="${name}">管理</button>
+        </div></td>
+      </tr>`;
+    }).join("");
+    wrap.innerHTML = `<table class="data-table" aria-label="已登记的声纹">
+      <thead><tr><th>姓名</th><th>角色职能</th><th>备注</th><th>重点</th><th>操作</th></tr></thead>
+      <tbody>${rows}</tbody></table>`;
+    wrap.oninput = event => {
+      const row = event.target.closest("tr[data-person]");
+      if (!row) return;
+      profileEdits.set(row.dataset.person, profileValues(row));
+      const save = row.querySelector("[data-save-spk-meta]");
+      if (save) {
+        save.textContent = "保存";
+        row.querySelector(".profileStatus").textContent = "未保存";
+      }
+    };
+  }
+
   function renderSpeakers() {
     const sp = state.speakers || {};
     const enrolled = sp.enrolled_speakers || [];
@@ -1019,47 +1216,7 @@
 
     document.getElementById("selfSpeakerName").textContent = sp.self_display_name || "我";
 
-    const tableWrap = document.getElementById("enrolledSpeakersWrap");
-    if (!enrolled.length) {
-      tableWrap.innerHTML = '<div class="empty-state">尚未录入熟人声纹。</div>';
-    } else {
-      const rows = enrolled
-        .map(
-          (s) => `
-          <tr>
-            <td>
-              <strong>${esc(s.name)}</strong>
-              ${s.is_self ? '<span class="badge badge-src-phone" style="margin-left:4px;">本人</span>' : ""}
-            </td>
-
-            <td>
-              <input type="text" class="input input-sm" value="${esc(s.tag)}" placeholder="角色备注" data-spk-tag-input="${esc(s.name)}" style="width:96px;" />
-            </td>
-            <td>
-              <input type="checkbox" ${s.vip_alert ? "checked" : ""} data-spk-vip-chk="${esc(s.name)}" />
-            </td>
-            <td>
-              <button class="btn btn-xs btn-ghost" data-save-spk-meta="${esc(s.name)}">保存</button><button class="btn btn-xs" data-manage-voice="${esc(s.name)}">管理</button>
-            </td>
-          </tr>
-        `
-        )
-        .join("");
-      tableWrap.innerHTML = `
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>姓名</th>
-
-              <th>备注</th>
-              <th>重点</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>${rows}</tbody>
-        </table>
-      `;
-    }
+    renderProfiles(enrolled);
 
     const anonBox = document.getElementById("anonymousClustersList");
     if (!anons.length) {
@@ -1156,7 +1313,7 @@
           clearInterval(timer);
           state.activeJobId = null;
           setTimeout(() => banner.classList.add("hidden"), 1200);
-          toast(job.message || "任务已完成", "success");
+          toast(job.message || "任务已完成", job.result?.failed_files?.length ? "error" : "success");
           await reloadAll(false);
         } else if (job.status === "failed") {
           clearInterval(timer);
@@ -1308,22 +1465,29 @@
         return;
       }
 
-      // Enrolled speaker meta save
+      const reset = e.target.closest("[data-reset-profile]");
+      if (reset) {
+        profileEdits.delete(reset.dataset.resetProfile);
+        renderProfiles(state.speakers.enrolled_speakers);
+        return;
+      }
       const spkMetaBtn = e.target.closest("[data-save-spk-meta]");
       if (spkMetaBtn) {
-        const nm = spkMetaBtn.dataset.saveSpkMeta;
-        const tagInput = document.querySelector(`[data-spk-tag-input="${CSS.escape(nm)}"]`);
-        const vipChk = document.querySelector(`[data-spk-vip-chk="${CSS.escape(nm)}"]`);
+        const row = spkMetaBtn.closest("tr");
+        const params = profileValues(row);
+        const controls = row.querySelectorAll("button,input,textarea");
+        controls.forEach(el => el.disabled = true);
         try {
-          await rpc("speakers.updateMeta", {
-            name: nm,
-            tag: tagInput ? tagInput.value : "",
-            vip_alert: vipChk ? vipChk.checked : false,
-          });
-          toast(`已保存「${nm}」的声纹档案设置`, "success");
-          await reloadAll(false);
+          const saved = await rpc("speakers.updateMeta", params);
+          profileEdits.delete(params.name);
+          const person = state.speakers.enrolled_speakers.find(s => s.name === params.name);
+          if (person) Object.assign(person, saved);
+          renderProfiles(state.speakers.enrolled_speakers);
+          toast(`已保存「${params.name}」的声纹资料`, "success");
         } catch (err) {
-          toast("保存失败：" + err.message, "error");
+          toast("保存失败，" + err.message, "error");
+          controls.forEach(el => el.disabled = false);
+          if (err.message.includes("档案已更新")) await reloadAll(false);
         }
         return;
       }

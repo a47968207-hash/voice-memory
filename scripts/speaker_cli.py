@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -23,6 +24,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import sherpa_onnx
 import glossary
+import speaker_profile
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().parent.parent))
@@ -85,6 +87,7 @@ def _save_speaker_embedding(
     duration_sec: float,
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
+    *, remark=None, suggestion=None,
 ) -> Dict:
     db = json.loads(VOICEPRINTS_PATH.read_text(encoding="utf-8"))
     speakers = db.setdefault("speakers", {})
@@ -102,10 +105,6 @@ def _save_speaker_embedding(
         entry["prototypes"] = protos
         entry["samples_count"] = int(entry.get("samples_count", 1)) + 1
         entry["total_seconds"] = round(float(entry.get("total_seconds", 0.0)) + duration_sec, 1)
-        if tag is not None and tag.strip():
-            entry["tag"] = tag.strip()
-        elif "tag" not in entry:
-            entry["tag"] = ""
         if vip_alert is not None:
             entry["vip_alert"] = bool(vip_alert)
         elif "vip_alert" not in entry:
@@ -119,12 +118,15 @@ def _save_speaker_embedding(
             "prototypes": [norm_v],
             "samples_count": 1,
             "total_seconds": round(duration_sec, 1),
-            "tag": tag.strip() if (tag and tag.strip()) else "",
+            "tag": "",
             "vip_alert": bool(vip_alert) if vip_alert is not None else False,
             "created_at": now_s,
             "updated_at": now_s,
         }
 
+        suggestion = suggestion or speaker_profile.suggest(day=now_s, origin="音频文件登记")
+        speaker_profile.update(speakers[name], suggestion=suggestion)
+    speaker_profile.update(speakers[name], role=tag, remark=remark)
     VOICEPRINTS_PATH.write_text(json.dumps(db, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     return speakers[name]
@@ -201,6 +203,7 @@ def cmd_list() -> int:
                 "total_seconds": v.get("total_seconds", 0),
                 "vip_alert": bool(v.get("vip_alert", False)),
                 "tag": v.get("tag", ""),
+                **speaker_profile.fields(v),
                 "updated_at": v.get("updated_at"),
             }
             for k, v in (db.get("speakers") or {}).items()
@@ -227,9 +230,10 @@ def cmd_enroll(
     audio_file: str,
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
+    remark: Optional[str] = None,
 ) -> int:
     emb, dur = extract_embedding_from_file(Path(audio_file))
-    entry = _save_speaker_embedding(name, emb, dur, tag=tag, vip_alert=vip_alert)
+    entry = _save_speaker_embedding(name, emb, dur, tag=tag, vip_alert=vip_alert, remark=remark)
     try:
         import sys
         sys.path.insert(0, str(VAULT_ROOT / "scripts"))
@@ -246,6 +250,7 @@ def cmd_enroll(
                 "samples_count": entry["samples_count"],
                 "vip_alert": bool(entry.get("vip_alert", False)),
                 "tag": entry.get("tag", ""),
+                **speaker_profile.fields(entry),
             },
             ensure_ascii=False,
             indent=2,
@@ -258,14 +263,14 @@ def cmd_tag(
     name: str,
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
+    remark: Optional[str] = None,
 ) -> int:
     db = json.loads(VOICEPRINTS_PATH.read_text(encoding="utf-8"))
     speakers = db.setdefault("speakers", {})
     if name not in speakers:
         raise KeyError(f"声纹库中未找到说话人: {name}")
     entry = speakers[name]
-    if tag is not None:
-        entry["tag"] = tag.strip()
+    speaker_profile.update(entry, role=tag, remark=remark)
     if vip_alert is not None:
         entry["vip_alert"] = bool(vip_alert)
     entry["updated_at"] = dt.datetime.now(SH_TZ).isoformat(timespec="seconds")
@@ -286,6 +291,7 @@ def cmd_tag(
                 "name": name,
                 "vip_alert": bool(entry.get("vip_alert", False)),
                 "tag": entry.get("tag", ""),
+                **speaker_profile.fields(entry),
             },
             ensure_ascii=False,
             indent=2,
@@ -300,6 +306,7 @@ def cmd_confirm(
     skip_voiceprint: bool = False,
     tag: Optional[str] = None,
     vip_alert: Optional[bool] = None,
+    remark: Optional[str] = None,
 ) -> int:
     real_name = glossary.canonical_name(real_name, json.loads(VOICEPRINTS_PATH.read_text()).get("speakers", {}))
     pend_data = json.loads(PENDING_PATH.read_text(encoding="utf-8"))
@@ -320,7 +327,9 @@ def cmd_confirm(
             real_name,
             target["embedding"],
             float(target.get("clean_seconds", 4.0)),
-            tag=tag,
+            tag=tag, remark=remark,
+            suggestion=speaker_profile.suggest([target.get("sample_text")], target.get("meeting_title"),
+                                               target.get("episode_time") or target.get("date")),
             vip_alert=vip_alert,
         )
 
@@ -394,6 +403,7 @@ def cmd_confirm(
                 "voiceprint_saved": enrolled_info is not None,
                 "vip_alert": bool(enrolled_info.get("vip_alert", False)) if enrolled_info else False,
                 "tag": enrolled_info.get("tag", "") if enrolled_info else "",
+                **speaker_profile.fields(enrolled_info or {}),
                 "updated_files": updated_files,
             },
             ensure_ascii=False,
@@ -412,19 +422,19 @@ def main() -> int:
     p_en = sub.add_parser("enroll", help="从一段干净单人录音直接登记熟人/本人声纹")
     p_en.add_argument("name", help="姓名（你自己的声音请填 '我' 或真名）")
     p_en.add_argument("audio", help="单人清晰语音文件路径（>=4秒）")
-    p_en.add_argument("--tag", default=None, help="人物角色或重点说明标签")
     p_en.add_argument("--vip", action="store_true", help="开启重点标记提醒（录音命中此人自动高亮）")
 
     p_cf = sub.add_parser("confirm", help="确认某场对话里的待确认说话人，写入声纹库并批量回刷文稿姓名")
     p_cf.add_argument("pending_id", help="待确认 ID（如 spk_20261221_1005_01）或占位符文本")
     p_cf.add_argument("name", help="真实姓名")
     p_cf.add_argument("--rename-only", action="store_true", help="仅改这篇文稿里的名字，不写入永久声纹库（如录音太吵时）")
-    p_cf.add_argument("--tag", default=None, help="人物角色或重点说明标签")
     p_cf.add_argument("--vip", action="store_true", help="开启重点标记提醒（录音命中此人自动高亮）")
 
     p_tg = sub.add_parser("tag", help="为已入库说话人新增或修改额外标记与重点提醒开关")
     p_tg.add_argument("name", help="已入库说话人姓名")
-    p_tg.add_argument("--tag", default=None, help="角色或重点说明文字")
+    for command in (p_en, p_cf, p_tg):
+        command.add_argument("--role", "--tag", dest="tag", help="角色职能")
+        command.add_argument("--remark", help="档案备注，仅保存在本机")
     vip_grp = p_tg.add_mutually_exclusive_group()
     vip_grp.add_argument("--vip", dest="vip", action="store_true", default=None, help="开启重点标记提醒")
     vip_grp.add_argument("--no-vip", dest="vip", action="store_false", help="取消重点标记提醒")
@@ -433,17 +443,17 @@ def main() -> int:
     if args.cmd == "list":
         return cmd_list()
     if args.cmd == "enroll":
-        return cmd_enroll(args.name, args.audio, tag=args.tag, vip_alert=True if args.vip else None)
+        return cmd_enroll(args.name, args.audio, tag=args.tag, remark=args.remark, vip_alert=True if args.vip else None)
     if args.cmd == "confirm":
         return cmd_confirm(
             args.pending_id,
             args.name,
             skip_voiceprint=args.rename_only,
-            tag=args.tag,
+            tag=args.tag, remark=args.remark,
             vip_alert=True if args.vip else None,
         )
     if args.cmd == "tag":
-        return cmd_tag(args.name, tag=args.tag, vip_alert=args.vip)
+        return cmd_tag(args.name, tag=args.tag, remark=args.remark, vip_alert=args.vip)
     return 0
 
 

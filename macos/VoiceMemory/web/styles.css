@@ -284,9 +284,23 @@ dialog .checks small{display:block}
 .timeRow{margin:10px 0}
 .timeRow input{min-height:36px}
 #organizerState{max-width:58%;text-align:right}
-#enrolledSpeakersWrap td:last-child{display:flex;gap:3px;justify-content:end}
-#enrolledSpeakersWrap td input[type=text]{width:clamp(72px,7vw,110px)!important}
-#enrolledSpeakersWrap td strong{white-space:normal;overflow-wrap:anywhere}
+@media(min-width:1101px){#panel-speakers .grid{grid-template-columns:minmax(0,1.55fr) minmax(0,1fr)}}
+.profileHelp{font-size:12px;margin-top:-5px}
+#enrolledSpeakersWrap table{table-layout:fixed;min-width:427px}
+#enrolledSpeakersWrap th:first-child{width:17%}
+#enrolledSpeakersWrap th:nth-child(2){width:24%}
+#enrolledSpeakersWrap :is(th,td):nth-child(4){width:38px;text-align:center}
+#enrolledSpeakersWrap th:last-child{width:99px;text-align:right;padding-right:14px}
+#enrolledSpeakersWrap td:first-child{white-space:normal;overflow-wrap:anywhere}
+#enrolledSpeakersWrap .input{width:100%;line-height:1.55;font-size:13px;min-height:33px}
+#enrolledSpeakersWrap textarea{field-sizing:content;max-height:110px;resize:vertical;overflow-wrap:anywhere}
+#enrolledSpeakersWrap textarea:focus{min-height:54px}
+#enrolledSpeakersWrap input[type=checkbox]{width:15px;height:15px;cursor:pointer}
+.profileSelf{margin-left:4px}
+.profileStatus{display:block;color:var(--accent);font-size:11px}
+.profileActions{display:flex;align-items:center;justify-content:flex-end;gap:3px;flex-wrap:wrap}
+#newVoiceFields{padding:12px 14px;margin:4px 0 8px;background:var(--bg);border-radius:10px}
+#newVoiceFields label{margin:8px 0 0;gap:5px}
 #openSearch{justify-content:flex-start;width:100%;font-size:13px;min-width:0}
 #openSearch kbd{margin-left:auto;white-space:nowrap}
 #searchLabel{white-space:nowrap;text-overflow:ellipsis;min-width:0;overflow:hidden}
@@ -337,8 +351,6 @@ dialog .checks small{display:block}
 
 
 .ico.search{padding:0;background:none;border:0;border-radius:0}
-#enrolledSpeakersWrap td:last-child{display:table-cell;text-align:right}
-#enrolledSpeakersWrap th:last-child{text-align:right;padding-right:15px}
 #flow[data-stage=knowledge] span:last-child{background:var(--accent);color:#fff}
 #searchWindow .activeHit{box-shadow:inset 3px 0 #2999ae}
 
@@ -387,3 +399,25 @@ dialog label.eraseText input{width:16px;height:16px;accent-color:#af392f;flex:no
 .voiceSample{margin-top:10px;padding:13px 14px;border-radius:10px;background:#f1f7fa;overflow-wrap:anywhere;font-size:13px}
 .voiceSample .anon-actions{margin-top:10px}
 .voiceSample .btn,.anon-actions .btn{font-size:12px;min-height:29px;padding:5px 10px}
+
+.attention,.followup{background:#fff7e9;color:#82541c;font-size:13px;padding:8px 14px}
+.attention{text-align:center}
+.followup{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-radius:10px;margin:4px 0 14px}
+.followup .btn,.attention .btn{color:inherit;text-decoration:underline;text-underline-offset:3px}
+.followup.neutral{background:#edf6f7;color:#245963}
+.followup p{width:100%;margin:0;color:inherit;overflow-wrap:anywhere}
+.auditRows{max-height:44vh;overflow:auto}
+.auditRows label,.checks label{overflow-wrap:anywhere}
+.auditRows label{display:flex;align-items:center;flex-direction:row;gap:10px;margin:0;padding:9px 0;border-top:1px solid var(--line)}
+.auditRows input{flex:none;width:15px;height:15px}
+.auditRows span{min-width:0}
+.auditRows small{display:block}
+.auditRows label:has(input:checked){color:var(--accent)}
+.reviewDiff{border-radius:10px;background:var(--bg);padding:12px 14px;font-size:13px;overflow-wrap:anywhere}
+.reviewDiff p{color:var(--ink);margin:3px 0 10px}
+.reviewDiff p:last-child{margin-bottom:0;color:var(--deep)}
+#modal{max-height:90vh;overflow:auto}
+#modal .checks label{cursor:pointer}
+#modal .kv strong{max-width:65%}
+#readerMain .rawControls .btn{min-height:32px;padding:6px 11px}
+.turn-row.cited{background:var(--wash)}

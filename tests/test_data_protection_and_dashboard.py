@@ -243,6 +243,60 @@ class DataProtectionAndDashboardTest(unittest.TestCase):
         self.assertEqual(res["status"], "no_new_audio")
         self.assertTrue((self.root / missing_rel).exists(), "Missing archived raw audio should be restored from inbox copy")
 
+    def test_only_equal_speech_can_link_across_sources_in_both_orders(self):
+        start = dt.datetime.now(run_batch.SH_TZ)
+        from transcribe_engine import SpeechTurn, EpisodeResult
+        def make(text, offset, seconds):
+            return EpisodeResult(1, 0, seconds, start+dt.timedelta(seconds=offset),
+                                 start+dt.timedelta(seconds=offset+seconds), seconds,
+                                 turns=[SpeechTurn(0,seconds,text=text)])
+        def duplicate(a, b):
+            return run_batch._find_cross_source_duplicate(a, "a", "openpin_notepin_s", [{
+                "capture_source":"apple_voice_memos","audio_uid":"b","episode_id":"other",
+                "text":run_batch._speech_text(t.text for t in b.turns),
+                "wall_start":b.wall_start,"wall_end":b.wall_end}])
+        base = "本次核对导入前后的编号，发现有一条记录没有导入，补上之后数量一致。"
+        original = make(base, 0, 80)
+        self.assertEqual(duplicate(original,make(base.replace("，",""), 1,80)), "other")
+        for item in (make("今天我们去公园踏青，然后去图书馆看有关金融历史的书。",0,80),
+                     make(base,20,50),make("另外还有一件独立的事情。"+base,0,80),make("",0,80)):
+            self.assertFalse(duplicate(original,item))
+            self.assertFalse(duplicate(item,original))
+
+    def test_failed_input_does_not_block_batch_and_can_be_repaired(self):
+        for hour in (8,9,10):
+            (self.root / f"inbox/2026-12-27_{hour:02d}-00-00.wav").write_bytes(bytes([hour]))
+        engine = MagicMock()
+        engine.split_episodes_on_calendar_boundaries.return_value = []
+        def decode(path):
+            if path.read_bytes() == bytes([8]):
+                raise ValueError("音频不完整")
+            return [1.]
+        with patch.object(sync_voice_memos,"sync_new_voice_memos",return_value={"status":"ok"}), \
+                patch.object(sync_openpin,"sync_new_openpin_recordings",return_value={"status":"ok"}), \
+                patch.object(run_batch,"LocalVoiceEngine",return_value=engine), \
+                patch.object(run_batch,"decode_audio_16k_mono",side_effect=decode) as read:
+            report = run_batch.run_pipeline()
+            self.assertEqual(report["files_processed"], 2)
+            self.assertEqual(len(report["failed_files"]), 1)
+            uid = report["failed_files"][0]["uid"]
+            state = run_batch._safe_read_state(dash_api.STATE_PATH)
+            row = state["processed_files"][uid]
+            self.assertEqual(row["failure_stage"], "decode")
+            self.assertTrue((self.root / row["archived_path"]).is_file())
+            self.assertEqual(run_batch.run_pipeline()["status"], "no_new_audio")
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(run_batch.run_pipeline(retry_uid=uid)["failed_files"][0]["attempts"], 2)
+            fixed = self.root / "repair.wav"
+            fixed.write_bytes(b"repaired")
+            with patch.object(dash_api, "api_batch_start") as batch:
+                dash_api.dispatch_rpc("batch.start", {"retry":"audio::"+uid[:12], "replacement":str(fixed)})
+                new = batch.call_args.kwargs["retry_uid"]
+            self.assertEqual(run_batch.run_pipeline(retry_uid=new)["files_processed"],1)
+            self.assertEqual(read.call_count,5)
+            self.assertTrue((self.root / row["archived_path"]).exists())
+            self.assertEqual(fixed.read_bytes(), b"repaired")
+
     def test_4_rename_episode_only_does_not_touch_voiceprints_or_other_episodes(self):
         ep1 = self._write_sample_episode("2026-12-27_0900-0910_01_abcdef_第一场.md")
         ep2 = self._write_sample_episode("2026-12-27_1000-1010_01_fedcba_第二场.md")

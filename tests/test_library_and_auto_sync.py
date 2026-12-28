@@ -55,6 +55,48 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(before, ep.read_bytes())
         self.assertEqual(api.dispatch_rpc("sessions.pending"), [])
 
+    def test_old_transcript_and_meeting_can_be_checked_independently(self):
+        target = self.root.parent / (self.root.name + "-notes")
+        self.addCleanup(__import__("shutil").rmtree, target)
+        (target / "meetings").mkdir(parents=True)
+        (self.root / "meetings").mkdir()
+        api.SETTINGS_PATH.write_text(json.dumps({"obsidian_sync":{"enabled":True,"voice_inbox_dir":str(target)}}))
+        name = "2026-01-02_历史讲座.md"
+        (self.root / "episodes" / name).write_text('---\ndate: "2026-01-02"\n---\n讲座正文')
+        note = self.root / "meetings/a.md"
+        note.write_text(f'---\nepisode_ref: "episodes/{name}"\n---\n原文')
+        (target / "meetings/a.md").write_text("手写批注")
+        item = next(x for x in api.api_recordings_list()["items"] if x["episode_filename"] == name)
+        self.assertEqual(item["tier"], "tier_2a_lecture")
+        self.assertEqual(item["obsidian_status"], "not_synced")
+        key = "transcripts/" + name
+        self.assertEqual(item["exports"][key], "not_synced")
+        self.assertFalse((target / key).exists())
+        with self.assertRaises(ValueError):
+            api.dispatch_rpc("obsidian.supplement", {"keys":["../bad.md"]})
+        self.assertFalse(api.dispatch_rpc("obsidian.supplement", {"keys":[key]})["remaining"])
+        self.assertEqual((target / key).read_bytes(), (self.root / "episodes" / name).read_bytes())
+        self.assertEqual((target / "meetings/a.md").read_text(), "手写批注")
+        self.assertEqual(len(list(target.rglob("*.md"))), 2)
+
+    def test_untracked_and_zero_turn_audio_has_controls(self):
+        folder = self.root / "archive_audio"
+        folder.mkdir()
+        for i in (1, 2):
+            (folder / f"2026-01-01_10000{i}.wav").write_bytes(bytes([i]))
+        raw = folder / "2026-01-01_100001.wav"
+        uid = run_batch._sha256(raw)
+        api.STATE_PATH.write_text(json.dumps({"processed_files": {uid: {
+            "status": "done", "archived_path": "archive_audio/" + raw.name, "episodes_count":0}}}))
+        data = api.api_recordings_list()
+        rows = [x for x in data["items"] if x["item_type"] == "processed_audio_only"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(x["raw_audio_exists"] and x["transcribe_status"] == "skipped" for x in rows))
+        with patch.object(api, "api_batch_start") as start:
+            api.dispatch_rpc("batch.start", {"retry": "audio::" + uid[:12]})
+            self.assertEqual(start.call_args.kwargs["retry_uid"], uid)
+        self.assertEqual(raw.read_bytes(), b"\x01")
+
     def test_category_validation_and_pending(self):
         self.assertEqual(api.dispatch_rpc("sessions.pending")[0]["episode_filename"], self.ep)
         with self.assertRaises(ValueError):
@@ -166,6 +208,132 @@ class OrganizerTests(unittest.TestCase):
                 'speakers: ["小安"]\nvip_speakers: []\n---\n## 分段带时间戳对话记录\n'
                 '- **[10:00:00 · 原音+00:00] 小安**：我按编号逐个核对导入结果。\n'
                 '- **[10:00:12 · 原音+00:12] 小安**：刚才问了小安。\n')
+
+    def test_pause_resume_and_source_selection(self):
+        self.org.configure({"enabled":False})
+        apple = self.root / "episodes/apple.md"
+        apple.write_text(self.source().replace("openpin_notepin_s", "apple_voice_memos"))
+        pin = self.root / "episodes/pin.md"
+        pin.write_text(self.source())
+        plan = self.org.preview()
+        self.assertEqual(plan["sources"], {"apple":[apple.name], "pin":[pin.name]})
+        with self.assertRaises(ValueError):
+            self.org.configure({"enabled":True, "include":["pin"], "preview":"stale"})
+        self.org.configure({"enabled":True, "include":["apple"], "preview":plan["version"]})
+        with patch.object(organize, "ask", return_value=self.ai):
+            self.org.sweep()
+            data = library.load(self.root)
+            self.assertIn(apple.name, data)
+            self.assertNotIn(pin.name, data)
+            self.assertNotIn(self.old.name, data)
+            self.org.configure({"pin":False})
+            later = pin.with_name("later.md")
+            later.write_text(self.source())
+            self.org.configure({"pin":True})
+            self.org.sweep()
+            self.assertNotIn(later.name, library.load(self.root))
+
+    def test_one_time_external_grant_and_changes_to_the_transcript(self):
+        self.ep.write_text(self.source().replace("openpin_notepin_s", "external_inbox"))
+        self.org.configure({"enabled": False})
+        turns = api._parse_dialogue_turns(run_batch._parse_frontmatter(self.ep)[1])
+        args = {"signature": library.version({"turns":turns}), "confirmed":True}
+        with patch.object(organize, "ask", return_value=self.ai) as ask:
+            self.org.sweep()
+            ask.assert_not_called()
+            self.org.request(self.ep, args)
+            self.org.sweep()
+            self.org.sweep()
+            ask.assert_called_once()
+            self.ep.write_text(self.ep.read_text().replace("刚才", "昨天"))
+            with self.assertRaises(ValueError):
+                self.org.request(self.ep, args)
+            self.org.sweep()
+            ask.assert_called_once()
+
+    def test_knowledge_disabled_reuses_summary_and_missing_page_is_reported(self):
+        self.org.configure({"knowledge":False})
+        with patch.object(organize, "ask", return_value=self.ai) as ask:
+            self.org.sweep()
+            def job():
+                return json.loads(self.org.jobs.read_text())[self.ep.name]
+            self.assertEqual(job()["knowledge"], "disabled")
+            self.org.configure({"knowledge":True})
+            self.org.sweep()
+            self.assertEqual(job()["knowledge"], "written")
+            (self.wiki / job()["page"]).unlink()
+            with patch.object(api, "STATE_PATH", self.root / "config/state.json"), \
+                    patch.object(api.sync_openpin, "discover_openpin_recordings",return_value=("ok",[],[])):
+                item = next(x for x in api.api_recordings_list()["items"] if x["episode_filename"] == self.ep.name)
+                self.assertEqual(item["progress"]["knowledge"], "missing")
+                self.org.request(self.ep, dict(confirmed=True,publish_only=True,signature=item["signature"]))
+            self.org.sweep()
+            self.assertTrue((self.wiki / job()["page"]).is_file())
+            ask.assert_called_once()
+
+    def test_invalid_quote_and_small_talk_are_distinct(self):
+        empty = self.ep.with_name("casual.md")
+        empty.write_text(self.source())
+        invalid = dict(self.ai, insights=[dict(self.ai["insights"][0], quote="原文没有提到这件事情")])
+        with patch.object(organize, "ask", side_effect=[dict(self.ai, insights=[]), invalid]) as ask:
+            self.org.sweep()
+            self.org.sweep()
+            self.assertEqual(ask.call_count, 2)
+        jobs = json.loads(self.org.jobs.read_text())
+        self.assertEqual(jobs[empty.name]["knowledge"], "none")
+        self.assertEqual(jobs[self.ep.name]["citations"], "review")
+        self.assertFalse(jobs[self.ep.name]["done"])
+        self.assertEqual(library.catalog(self.settings), [])
+        self.org.request(self.ep, dict(confirmed=True, dismiss_quote=True, signature=jobs[self.ep.name]["hash"]))
+        self.assertEqual(json.loads(self.org.jobs.read_text())[self.ep.name]["citations"], "dismissed")
+
+    def test_name_review_preserves_notes_and_only_changes_generated_summary_on_approval(self):
+        self.ai["summary"] = "小安按编号逐个核对导入结果。"
+        with patch.object(organize, "ask", return_value=self.ai) as ask:
+            self.org.sweep()
+            note = next((self.wiki / "tacit-knowledge").glob("*.md"))
+            note.write_text(note.read_text()+"手写批注")
+            before = note.read_text()
+            entry = library.load(self.root)[self.ep.name]
+            library.patch(self.root, self.ep.name, {"note":"本人笔记", "version":library.version(entry)}, [], MagicMock())
+            api.api_speakers_rename_episode_only(self.ep.name, "小安", "小吴", 0)
+            self.org.sweep()
+            ask.assert_called_once()
+            data = library.load(self.root)[self.ep.name]
+            self.assertEqual(data["agent"]["summary"], self.ai["summary"])
+            self.assertIn("小吴", data["speaker_review"][0]["after"])
+            self.assertEqual(before, note.read_text())
+            api.dispatch_rpc("sessions.reviewName", {"action":"apply","episode_filename":self.ep.name,
+                                                    "version":library.version(data)})
+            current = library.load(self.root)[self.ep.name]
+            self.assertIn("小吴", current["agent"]["summary"])
+            self.assertEqual(current["note"], "本人笔记")
+            self.assertTrue(note.read_text().startswith(before))
+            self.assertIn("小吴",note.read_text())
+            self.assertNotIn("speaker_review", current)
+            self.assertNotIn(self.old.name, library.load(self.root))
+
+    def test_manual_summary_and_unrelated_utterance_are_not_edited(self):
+        self.ai["summary"] = "小安按编号逐个核对导入结果。"
+        with patch.object(organize, "ask", return_value=self.ai):
+            self.org.sweep()
+        entry = library.load(self.root)[self.ep.name]
+        library.patch(self.root, self.ep.name, {"summary":"小安的手写摘要", "version":library.version(entry)}, [], MagicMock())
+        api.api_speakers_rename_episode_only(self.ep.name, "小安", "小吴", 1)
+        current = library.load(self.root)[self.ep.name]
+        self.assertNotIn("speaker_review", current)
+        self.assertEqual(current["summary"],"小安的手写摘要")
+
+    def test_duplicate_can_be_separated(self):
+        before = self.source().replace("date:", 'duplicate_of_episode: "other"\nauto_ignored_tier3: true\ndate:')
+        self.ep.write_text(before)
+        with patch.object(organize,"ask",return_value=self.ai) as ask:
+            self.org.sweep()
+            ask.assert_not_called()
+            api.dispatch_rpc("sessions.separate", {"episode_filename":self.ep.name,"primary":"other"})
+            self.org.sweep()
+            ask.assert_called_once()
+        self.assertIn("我按编号逐个核对", self.ep.read_text())
 
     def test_only_new_transcripts_and_verified_knowledge(self):
         self.ai["insights"].append(dict(self.ai["insights"][0], quote="此句根本不存在于逐字稿中"))

@@ -45,6 +45,12 @@ def _unit(values):
     return vector / length
 
 
+def voice_version(people):
+    """仅在姓名或参与比对的声纹样本变化后，让原有复查结果失效。"""
+    return library.version({name: entry.get("prototypes") or [entry.get("centroid")]
+                            for name, entry in people.items()})
+
+
 def compare(people, me, marked, pending, embed, settings):
     """分别比较档案和已确认片段，避免用同一份原音相互佐证。"""
     threshold = float(settings.get("auto_fill_cosine_threshold", 0.64))
@@ -109,7 +115,7 @@ def compare(people, me, marked, pending, embed, settings):
             candidates.append({**clip, "speech_seconds": seconds})
             chosen.append(vec)
     return {"pending": len(pending), "checked": checked, "marked": len(marked), "usable": usable,
-            "suggestions": suggestions, "candidates": candidates, "profile": library.version(people)}
+            "suggestions": suggestions, "candidates": candidates, "profile": voice_version(people)}
 
 
 class ReviewQueue:
@@ -122,6 +128,7 @@ class ReviewQueue:
         self.result = {}
         self.state = "idle"
         self.last_change = None
+        self._voice_mtime = self._voice_version = None
 
     def schedule(self, delay=30):
         with self.condition:
@@ -148,7 +155,17 @@ class ReviewQueue:
                 return path.stat().st_mtime_ns
             except OSError:
                 return 0
-        return tuple(mtime(self.root / p) for p in ("episodes", "config/voiceprints.json", "config/voice_review.json"))
+        profiles = self.root / "config/voiceprints.json"
+        changed = mtime(profiles)
+        if changed != self._voice_mtime:
+            try:
+                people = run_batch._safe_read_state(profiles).get("speakers") or {}
+                self._voice_version = voice_version(people)
+                self._voice_mtime = changed
+            except (OSError, RuntimeError, TypeError, AttributeError):
+                # 读取失败时保留原有重试机制，下次检查重新读取。
+                self._voice_version = self._voice_mtime = None
+        return mtime(self.root / "episodes"), self._voice_version, mtime(self.root / "config/voice_review.json")
 
     def loop(self):
         while True:
