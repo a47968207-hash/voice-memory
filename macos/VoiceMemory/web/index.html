@@ -25,7 +25,7 @@
     <div class="device">
       <button class="device-top" id="deviceOptions"><i data-icon="pin"></i>NotePin S<span id="battery"></span></button>
       <div class="device-meta"><i id="devDot"></i><span id="devMetaText">正在检查连接</span></div>
-      <label class="switch">录完即转写<input type="checkbox" class="toggle" id="autoSync"></label>
+      <label class="switch"><span id="modeLabel">智能模式</span><input type="checkbox" class="toggle" id="autoSync"></label>
       <div class="flex"><button class="btn" id="btnSidebarConnect">连接</button><button id="btnSidebarSync" class="btn">同步</button></div>
     </div>
   </aside>
@@ -81,6 +81,7 @@
               <button class="btn" id="btnMicPreview" disabled>试听</button>
               <button class="btn" id="btnMicCommit" disabled>保存声纹</button>
             </div>
+            <div id="voiceCandidates"></div>
             <div class="hidden" id="micMeterWrap"><div id="micMeterFill"></div><span id="micTimerText"></span></div>
           </div>
           <div class="card">
@@ -89,8 +90,11 @@
           </div>
         </div>
         <div class="card">
-          <h2>待确认的声音</h2>
-          <p>先试听，再选择本人或已登记的人。听不准可以稍后处理。</p>
+          <div class="flex between"><h2>待确认的声音</h2>
+            <button class="btn text" id="reviewNow"><i data-icon="refresh"></i>立即复查</button>
+          </div>
+          <p>点「这是我」只修改本场姓名。停止标注 30 秒后，自动复查其余声音。</p>
+          <div id="reviewReport" class="reviewReport" role="status"></div>
           <div id="anonymousClustersList"></div>
         </div>
       </div>
@@ -123,26 +127,66 @@
           <div class="card">
             <h2>自动处理</h2>
             <div id="flow"><span>同步</span><b>›</b><span>转写</span><b>›</b><span>整理</span><b>›</b><span>知识库</span></div>
-            <label class="switch">胶囊录完即同步并转写<input type="checkbox" id="autoSyncMore" class="toggle"></label>
-            <label class="switch">定时汇总转写所有来源<input type="checkbox" id="scheduleOn" class="toggle"></label>
+            <label class="switch">定时处理所有来源<input type="checkbox" id="scheduleOn" class="toggle"></label>
             <button id="scheduleTimeButton" class="btn"><i data-icon="calendar"></i><span id="scheduleTimes"></span><span class="right">编辑时间</span></button>
-            <p>到时统一检查胶囊和 Apple 本地录音。设备离线时先处理本地文件，重连后补取。</p>
-            <label class="switch">登录 Mac 时在后台启动<input type="checkbox" id="login" class="toggle"></label>
-            <p>开启自动同步后，关闭窗口仍可接收录音。退出应用会暂停接收，重新打开后补取。自动同步保留设备原件。</p>
+            <p id="networkHint">通过蓝牙补取胶囊录音，同时检查 Apple 本地录音。</p>
+            <div class="scheduleReport" id="scheduleReport"></div>
+            <div class="verifyAudio">
+              <div><strong>Apple 本地录音</strong><span id="appleReport" role="status"></span></div>
+              <button class="btn" id="appleVerify" title="逐份解码检查，不导入或转写录音">检查读取</button>
+            </div>
+            <details id="powerOptions">
+              <summary>蓝牙与节能设置</summary>
+              <label class="switch">仅定时模式下，完成后断开蓝牙<input class="toggle" type="checkbox" data-pref="disconnect"></label>
+              <label class="switch">记录电量变化<input class="toggle" type="checkbox" data-pref="history"></label>
+              <label class="switch">登录 Mac 时在后台启动<input type="checkbox" id="login" class="toggle"></label>
+              <p>自动同步保留胶囊原件。若本次未能取回，下次定时处理会再检查。</p>
+            </details>
+            <div class="powerDivider"></div>
+            <label class="switch"><span id="autoLabel">智能模式</span><input type="checkbox" id="autoSyncMore" class="toggle"></label>
+            <p id="autoHint"></p>
+            <details id="liveOptions">
+              <summary>录完即转写设置</summary>
+              <label class="switch">连接策略<select data-pref="mode"><option value="smart">智能模式</option><option value="instant">即时模式</option></select></label>
+              <label class="switch" id="intervalRow">定期核对间隔<select data-pref="interval" data-number><option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option><option value="300">5 分钟</option></select></label>
+              <label class="switch" id="idleRow">空闲后暂停连接<select data-pref="idle_minutes" data-number><option value="0">不暂停</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select></label>
+              <label class="switch">掉线后自动重连<input class="toggle" type="checkbox" data-pref="reconnect"></label>
+              <label class="switch">低电量暂停<select data-pref="threshold" data-number><option value="0">不暂停</option><option value="10">≤ 10%</option><option value="15">≤ 15%</option><option value="20">≤ 20%</option><option value="30">≤ 30%</option></select></label>
+              <label class="switch">夜间节能<input class="toggle" type="checkbox" data-pref="night"></label>
+              <div class="flex wrap" id="quietTimes"><input aria-label="夜间节能开始" type="time" data-pref="quiet_start">至<input aria-label="夜间节能结束" type="time" data-pref="quiet_end"></div>
+              <p>暂停期间不主动连接。空闲暂停时长与所选时间相同。低电量时每半小时复查一次。定时任务独立执行。</p>
+            </details>
           </div>
           <div class="card">
             <h2>NotePin S</h2>
             <div class="kv" id="systemDeviceDetail"></div>
+            <div id="batteryTrend" class="batteryTrend"></div>
+            <div id="pairingConflict" class="hidden" role="status">
+              <strong>胶囊保留了其他客户端的配对信息</strong>
+              <p>Mac 暂时无法接收新录音。请在手机 PLAUD App 断开连接并退出，再点「连接」。若仍有冲突，请先确认所有录音已备份，再检查设备绑定。抹掉设备会永久删除未同步录音。</p>
+            </div>
             <div class="flex wrap">
               <button class="btn" id="btnSysConnect">连接</button>
               <button class="btn" id="btnSysBleSync">蓝牙同步</button>
               <button class="btn" id="btnSysDisconnect">断开并暂停自动同步</button>
             </div>
+            <details id="findHelp">
+              <summary>在 iPhone 上设置 Apple 查找</summary>
+              <p>胶囊开关只反映设备设置。请在 iPhone 的「查找 → 物品」中确认是否已添加。</p>
+              <button class="btn" id="phonePause">暂停 Mac 连接 10 分钟</button>
+              <p>已在「查找」中看到胶囊时，无需重新配对。连接 PLAUD App 可能改变配对信息，并在传输后移除设备原件。请先确认录音已保存。</p>
+              <ol>
+                <li>在 iPhone 设置中允许 PLAUD 使用蓝牙。靠近胶囊，在 PLAUD App 里连接原账号的 NotePin S。</li>
+                <li>打开胶囊设置，选择 Find My，按提示添加。连接失败时先在 iPhone 设置中重新开启蓝牙。</li>
+                <li>在 iPhone 的「查找」中打开「物品」，轻点「＋ → 添加其他物品」，选择胶囊并完成注册。</li>
+                <li>确认胶囊出现在物品列表。在 PLAUD App 中断开连接并退出，恢复 Mac 接收。确认蓝牙状态为「已连接」后，程序会检查遗漏录音。</li>
+              </ol>
+            </details>
             <details>
               <summary>更多设备选项</summary>
               <div class="flex wrap">
-                <button class="btn" id="btnSysWifiSync">通过热点传输</button>
-                <button class="btn" id="btnToggleFindMy">切换 Apple 查找</button>
+                <button class="btn" id="btnSysWifiSync">手动 Wi-Fi 快传</button>
+                <button class="btn" id="btnToggleFindMy">Apple 查找</button>
                 <button class="btn" id="btnMigrateOpenPin">从 Open Pin 迁移配对</button>
                 <button class="btn" id="btnImportPairing">导入配对</button>
                 <button class="btn" id="btnExportPairing">导出配对</button>
@@ -161,7 +205,7 @@
             <label class="switch">自动生成主题、分类和摘要<input type="checkbox" class="toggle" id="organizeOn"></label>
             <label class="switch">同时整理 Apple 语音备忘录<input type="checkbox" class="toggle" id="appleOn"></label>
             <label class="switch">将可复用的经验写入隐性知识<input type="checkbox" class="toggle" id="knowledgeOn"></label>
-            <label class="switch">整理模型<select id="aiModel"><option value="gemini-4-neon-low">Gemini Neon · 快速</option><option value="gemini-4-neon-medium">Gemini Neon · 标准</option><option value="">Antigravity 默认模型</option></select></label>
+            <label class="switch">整理模型<select id="aiModel"><option value="gemini-4-carbon-high">Gemini Carbon · 高</option><option value="gemini-4-neon-low">Gemini Neon · 快速</option><option value="gemini-4-neon-medium">Gemini Neon · 标准</option><option value="">Antigravity 默认模型</option></select></label>
             <p>自动整理会将新会话文字交给 Antigravity，使用当前账号的模型额度。原音和声纹留在本机。隐性知识单独写入个人知识库。</p>
           </div>
           <div class="card">

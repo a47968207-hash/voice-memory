@@ -1,12 +1,12 @@
 # Voice Memory
 
-在 Mac 上把 NotePin S、iPhone 和 Apple Watch 的录音转成带时间戳的中文逐字稿。按原话查找会话，回听对应片段，也可以把笔记同步到 Obsidian。
+在 Mac 上将 NotePin S、iPhone 和 Apple Watch 的录音转成带时间戳的中文逐字稿。可以按原话搜索会话，按时间回听录音，也可以把笔记同步到 Obsidian。
 
-**NotePin 功能的灵感来自 [Open Pin](https://github.com/Obednal97/OpenPin)。** 我们选用了自动获取设备录音的功能。停止录音后，Voice Memory 会通过蓝牙把已经保存的录音传到 Mac，校验音频，再在本机转写。自动同步保留设备上的原件。部分蓝牙通信与音频处理代码改编自 Open Pin，详见[来源说明](third_party/OpenPin/NOTICE.md)和 [MIT 许可](third_party/OpenPin/LICENSE)。
+**NotePin 功能的灵感来自 [Open Pin](https://github.com/Obednal97/OpenPin)。** 本项目采用了自动获取设备录音的功能。开启接收后，Voice Memory 会在录音停止并保存后，通过蓝牙将音频传到 Mac，校验音频，再在本机转写。自动同步保留设备上的原件。部分蓝牙通信与音频处理代码改编自 Open Pin，详见[来源说明](third_party/OpenPin/NOTICE.md)和 [MIT 许可](third_party/OpenPin/LICENSE)。
 
-**macOS 桌面控制台可选。** 用命令行就能自动接收 NotePin S 录音。只想处理手机录音或已有音频，可以直接安装基础版。
+**macOS 桌面控制台可选。** 处理手机录音或本地音频只需安装基础版。使用 NotePin S 时，加装蓝牙依赖即可通过命令行自动接收和转写。Obsidian 和 Antigravity 均可按需启用。
 
-[English](README_EN.md) · [自动接收 NotePin S 录音](#notepin) · [安装控制台](#console) · [测试](https://github.com/a47968207-hash/voice-memory/actions/workflows/tests.yml)
+[English](README_EN.md) · [自动接收 NotePin S 录音](#notepin) · [定时处理](#schedule) · [可选控制台](#console) · [声纹复查](#voices) · [版本更新](#upgrade) · [测试](https://github.com/a47968207-hash/voice-memory/actions/workflows/tests.yml)
 
 下面是一次实际运行。程序将 17.7 秒的合成普通话转成文字，按时间截取 6 秒原音，再次同步时保留了手写批注。演示缩短了等待时间。
 
@@ -43,12 +43,12 @@ cd voice-memory
 .venv/bin/python scripts/watch_notepin.py
 ```
 
-允许终端访问蓝牙，保持 Mac 唤醒、设备在蓝牙范围内。录音停止后，程序等文件大小稳定再传输，校验通过后自动转写。断开连接时会重试。打开 `episodes/` 查看逐字稿。按 `Ctrl+C` 停止接收，下次运行第二条命令即可。命令行接收程序和桌面控制台任选一个运行。
+允许终端访问蓝牙，保持 Mac 唤醒、设备在蓝牙范围内。录音停止后，程序等文件大小稳定再传输，校验通过后自动转写。断开连接时会重试。打开 `episodes/` 查看逐字稿。按 `Ctrl+C` 停止接收，下次运行第二条命令即可。命令行接收程序和桌面控制台任选一个运行。切换到命令行前，请完全退出控制台，单独关闭窗口会保留后台进程。
 
 ## 处理手机录音和本地文件
 
 1. 在 iPhone 和 Mac 上为同一 Apple 账户开启[语音备忘录同步](https://support.apple.com/zh-cn/guide/voice-memos/vma6cc4d0571/mac)。确认 Mac 上已有音频文件。也可以把音频副本放入 `inbox/`。
-2. 检查 `config/settings.json`。只用手机时，可将 `openpin.enabled` 和 `notepin_driver.enabled` 都设为 `false`。只导入指定文件时，再将 `apple_voice_memos.enabled` 设为 `false`。要写入 Obsidian，请开启 `obsidian_sync.enabled`，将 `voice_inbox_dir` 指向仓库中的专用目录，例如 `~/Documents/MyVault/voice-inbox`。上级目录须已存在，笔记目录与本项目目录不能相互包含。
+2. 检查 `config/settings.json`。只用手机时，可将 `openpin.enabled` 和 `notepin_driver.enabled` 都设为 `false`。只导入指定文件时，再将 `apple_voice_memos.enabled` 设为 `false`。要写入 Obsidian，请开启 `obsidian_sync.enabled`，将 `voice_inbox_dir` 指向 Obsidian 笔记库中的专用目录，例如 `~/Documents/MyVault/voice-inbox`。上级目录须已存在，笔记目录与本项目目录不能相互包含。
 3. 如需识别本人的发言，先用一段只有自己说话的录音登记声纹。第二条命令处理最近的录音，去掉 `--latest` 可处理其余待转写文件。
 
 ```bash
@@ -56,7 +56,26 @@ bash scripts/enroll_me.sh file "/路径/个人独白.m4a"
 .venv/bin/python scripts/run_batch.py --latest
 ```
 
-首次导入默认回看最近 24 小时。需要定时处理时，运行 `bash scripts/install_schedule.sh install`，默认每天 13:00 和 20:30 执行，时间可在 `batch_schedule_times` 修改后重新安装。使用 `uninstall` 关闭。未运行接收程序且没有安装控制台时，定时任务直接处理 Mac 上已保存的录音。
+首次自动导入默认检查最近 24 小时。运行 `.venv/bin/python scripts/sync_voice_memos.py --list` 可以查看终端能列出的语音备忘录。可选控制台还支持[逐份解码检查](#apple-check)。
+
+<a id="schedule"></a>
+## 定时处理与录完即转写
+
+两种方式可以同时使用。比如工作时开启蓝牙接收，晚上再核对一次胶囊和 Apple 本地录音。自动接收使用蓝牙，不会自动切换 Mac 的 Wi-Fi 网络。
+
+| 使用方式 | 何时处理 | 怎样启用 |
+| --- | --- | --- |
+| 录完即转写 | 胶囊录音停止且文件保存稳定后，接收并转写胶囊录音 | 启动命令行接收程序，或在控制台开启「录完即转写」 |
+| 定时处理所有来源 | 到点检查已启用的本机来源。命令行接收程序正在运行或已安装本项目的控制台时，还会核对胶囊 | 安装下方定时任务，或在控制台「更多」中开启「定时处理所有来源」 |
+
+新配置预设每天 **20:30**，启用定时任务后生效。已有配置保留原来的时间。修改 `config/settings.json` 中的 `batch_schedule_times` 后重新运行安装命令即可。
+
+```bash
+bash scripts/install_schedule.sh install
+bash scripts/install_schedule.sh status
+```
+
+运行 `bash scripts/install_schedule.sh uninstall` 可关闭定时任务。只需要定时检查本地文件时，基础版即可。希望到点时直接从胶囊接收、平时断开蓝牙，可以安装可选控制台，只开启定时处理。
 
 <a id="console"></a>
 ## 可选的 macOS 桌面控制台
@@ -68,29 +87,64 @@ bash scripts/build_macos_app.sh
 open "/Applications/Voice Memory.app"
 ```
 
-首次使用时允许蓝牙访问。在“更多”中的 NotePin S 设备选项里选择“从 Open Pin 迁移配对”，然后开启“录完即转写”。已经迁移过配对的用户可以直接开启。只使用本地文件时可跳过配对。
+### 连接胶囊与节能设置
 
-- **自动同步**。Mac 保持唤醒，胶囊在蓝牙范围内，且应用正在运行时，程序定期检查录音状态。停止录音后，等待两次读取的文件大小一致，再接收、校验、归档并转写。断开连接时稍后重试。自动同步不会删除设备原件。关闭窗口仍可在后台运行，完全退出会暂停接收。“更多”里可设置登录时启动。
+只用本地文件时可跳过配对。使用 NotePin S 时，允许控制台访问蓝牙。在「更多 → NotePin S → 更多设备选项」选择「从 Open Pin 迁移配对」。已迁移过的设备可直接连接。
+
+- **录完即转写**在新配置中默认关闭。开启后，默认使用智能模式监听录音通知，每 5 分钟核对一次设备文件列表，重连后也会补查。请让 Mac 保持唤醒并让胶囊处于蓝牙范围内。
+- **定时处理所有来源**可以在「更多」中编辑时间。胶囊离线时先处理本机录音，本次定时任务在约 5 分钟内尝试重连。仍未接收的录音会在下次定时任务或智能模式重连时再检查。
+- **节能设置**位于「更多 → 录完即转写设置」和「蓝牙与节能设置」。可设置核对间隔、空闲暂停、低电量暂停、夜间节能和自动重连，也可以选择检查更频繁的即时模式。定时任务独立执行。手动 Wi-Fi 快传会切换网络，无法确认原网络时会提示改用蓝牙。
+- **手机连接与 Apple 查找**。在“更多 → NotePin S → 在 iPhone 上设置 Apple 查找”中暂停 Mac 连接 10 分钟。按 [PLAUD 设置说明](https://support.plaud.ai/hc/en-us/articles/57806296675225-How-to-set-up-Find-My-for-my-Plaud-NotePin-S)在手机完成添加，并在 iPhone 的“查找 → 物品”确认。控制台中的设备开关只能反映胶囊端设置，注册结果请以 iPhone 的物品列表为准。请先确认 Mac 已保存录音，[PLAUD App 可能在传输后移除设备原件](https://support.plaud.ai/hc/en-us/articles/53640104184985-Transfer-Files)。完成后请在手机 App 中断开连接并退出，恢复 Mac 接收，确认控制台显示已连接。若提示配对冲突，说明胶囊仍保留其他客户端的配对信息。请先备份全部录音，再检查设备绑定。[移除设备会永久删除未同步的录音](https://support.plaud.ai/hc/en-us/articles/63429895998617-Unbind-a-device-from-your-account)。查看已添加物品的位置时，直接打开 Apple 查找即可。
+
+<a id="apple-check"></a>
+### 检查 Apple 本地录音
+
+打开「更多 → Apple 本地录音 → 检查读取」。应用会逐份解码本机可见的录音，显示成功数量、时长异常和检查时间。检查不会导入录音、连接胶囊或启动转写。检查范围包括首次导入日期以前的本地录音，因此可读取数量可能大于已导入数量。
+
+若提示未授权，请在[隐私与安全性](https://support.apple.com/zh-cn/guide/mac-help/mchl211c911f/27/mac/27)中核对 Voice Memory 的权限，再退出并重新打开应用。终端和控制台分别使用各自的系统授权。
+
+### 查找会话与删除原音
+
 - **查找会话**。可选工作讨论、闲谈与想法、生活相关。按日期、来源和状态筛选后，搜索主题、姓名、摘要或原话。点击时间戳或波形回听。详情中的大小指原始音频文件大小。
-- **自动整理**。在 Mac 上安装并登录 [Antigravity CLI](https://antigravity.google/docs/cli/headless/)，确认 `agy models` 能列出可用模型，再到“更多”开启自动整理。新录音先在本机转写，再把逐字稿文字交给当前账号的模型生成主题、摘要和分类。原音与声纹留在本机，原话可能包含姓名等个人信息。手动编辑优先。可分别关闭 Apple 录音整理和知识库写入。
-- **整理经验**。个人知识库需配置下方索引。程序只新建含可核对原话的单次经验页，附时间和逐字稿链接。网络中断会自动重试，写入知识库失败时保留已生成的摘要。首次启用前已有的会话不自动提交。
-- **声纹管理**。点击“这是我”只修改本次会话的姓名。选择已有人员时，可选用试听片段补充声纹。逐字稿支持单句纠正。档案管理支持合并和删除，删除会移除当前声纹及姓名热词，保留历史逐字稿、本机备份和原音。
-- **关联知识**。个人心得只保存在本机。在 `config/settings.json` 中把 `obsidian_sync.decision_vault_index` 指向个人知识库的 `INDEX.md`，即可在应用内查看同级 `tacit-knowledge/`、`meetings/` 和 `topics/` 下的笔记。应用识别引用逐字稿的链接，按录音时间匹配的旧版纪要另作标注。你可以手动关联已有资料，无需开启文字同步。
+- **删除整份原音**。在“全部会话”中选择录音，点击垃圾桶。确认前会列出使用同一份原音的所有会话。删除会清除本机归档、接收副本和待确认的试听片段。默认同时删除关联的会话、逐字稿、摘要和会话内心得。取消勾选「同时删除关联会话」可以保留文字。以后从其他来源读到内容完全相同的文件时会跳过。应用保留已登记的声纹、独立知识笔记、已导出的资料和外部来源中的文件。删除后无法在应用内撤销。
+
+### 自动整理与隐性知识
+
+- **自动整理**。在 Mac 上安装并登录 [Antigravity CLI](https://antigravity.google/docs/cli/headless/)，确认 `agy models` 能列出可用模型，再到“更多”开启自动整理。默认使用 Gemini Carbon 高，如账号没有此模型，可改选其他可用模型。新录音先在本机转写，再把逐字稿文字交给当前账号的模型生成主题、摘要和分类。原音与声纹留在本机，原话可能包含姓名等个人信息。手动编辑优先。可分别关闭 Apple 录音整理和知识库写入。
+- **整理经验**。个人知识库需配置下方索引。程序只新建含可核对原话的单次经验页，附时间和逐字稿链接。经验页标题采用「主题｜具体做法」，例如「文件导入｜按编号逐项核对遗漏」。网络中断会自动重试，写入知识库失败时保留已生成的摘要。首次启用前已有的会话不自动提交。
+- **关联知识**。个人心得只保存在本机。在 `config/settings.json` 中把 `obsidian_sync.decision_vault_index` 设为个人知识库中 `INDEX.md` 的绝对路径。如需写入经验页，请在索引旁创建 `tacit-knowledge/` 目录并打开「将可复用的经验写入隐性知识」。可以在应用内查看同级 `tacit-knowledge/`、`meetings/` 和 `topics/` 下的笔记。应用识别引用逐字稿的链接，按录音时间匹配的旧版纪要另作标注。你可以手动关联已有资料，无需开启文字同步。
+
+<a id="voices"></a>
+### 声纹复查与姓名纠正
+
+- **声纹管理**。点击「这是我」会更新本次会话中该说话人的姓名。若只有一句需要修改，请在逐字稿中点「纠正」。最后一次标注 30 秒后，应用在本机复查待确认的声音。你也可以点「立即复查」。复查只显示建议，听不清时可以暂时不选。已登记的人员可以合并或删除，历史逐字稿和本机备份会保留。
+- **补充本人声纹**。应用在本机用已标注的片段辅助比对。复查期间临时提取的声纹特征只保存在内存中，不会重新转写历史录音。来自不同录音的相似声音可以出现在「我的声纹 → 可补充的本人片段」。试听后确认只有本人说话，再点「补充到本人声纹」。只有单独确认后，样本才会加入长期档案，供以后识别。已有本人样本都会保留。选择「忽略片段」后，该片段不再参与复查。
 - **姓名与术语**。姓名来自已登记声纹的其他人。姓名与术语可分组管理，可新建、改名或合并分组。日程参会人不会自动加入词典。纠错规则在此页的“更多”中。
 
-第一次默认检查最近 24 小时。先在 `Voice Memory.app` 或项目的 `episodes/` 查看逐字稿，再到 Obsidian 的 `voice-inbox/ramblings/` 找当天的想法，会议草稿在 `meetings/`，完整会议与课程逐字稿同步在 `transcripts/`。
+### 查看整理结果
 
-**定时汇总转写**可在“更多”中单独开关和编辑时间，默认每天 13:00 和 20:30。到时应用会在后台检查已配对的胶囊和 Apple 本地录音，处理已经保存的新文件。设备离线时先处理本机文件，重连后补取。若显示“Apple 录音未授权”，请在 macOS 的“隐私与安全性”中检查 Voice Memory 的访问权限。允许读取语音备忘录后，已启用的定时任务会自动补查。手机查看笔记还需自行配置 Obsidian 仓库同步。
+在控制台或项目的 `episodes/` 查看逐字稿。启用 Obsidian 文字同步后，专用目录中的 `ramblings/` 保存每日笔记，`meetings/` 保存会议草稿，`transcripts/` 保存会议和课程逐字稿。
 
 ## 如何保留批注和原音
 
 - **在 Obsidian 里补充内容。** 目标笔记经过编辑后，程序保留原文。如果当天又有新录音，更新稿会出现在 `待合并/`。核对后把需要的段落复制到笔记中。保留批注的笔记后续仍由你合并。项目目录中的文件会重新生成。
 - **按时间回听。** 将下面命令中的路径和时间替换成实际值。默认从指定时间前 5 秒开始，片段保存到 `clips/`。
-- **原音默认永久保留。** 默认配置 `"raw_audio_keep_days": "forever"` 永久留存归档原音，供随时对照时间戳回听以及未来更强多模态模型持续挖掘；程序不删除 Apple 语音备忘录源文件，默认也不删除 NotePin S 硬件内文件。如需定期清理可在设置中改为保留天数。
+- **原音默认永久保留。** `retention.raw_audio_keep_days` 的默认值是 `"forever"`，也可以设为保留天数。本机的归档清理不会删除 Apple 语音备忘录或胶囊上的源文件。
 
 ```bash
 .venv/bin/python scripts/clip_audio.py "episodes/文件名.md" 09:15:10 --duration 25
 ```
+
+<a id="upgrade"></a>
+## 更新已有安装
+
+在项目目录执行 `git pull --ff-only`。如果新版调整了依赖，请按原来的安装方式重新运行对应的 `setup_models.sh` 命令。只用命令行时，重新启动接收程序即可，无需编译应用。脚本会保留现有的个人配置。
+
+### 已安装可选控制台时
+
+默认安装方式从当前项目的 `macos/VoiceMemory/web/` 和 `scripts/` 读取界面和程序。请将项目放在只有可信用户和程序能修改的位置。日常更新后退出并重新打开应用即可。再次执行 `bash scripts/build_macos_app.sh` 会验证现有应用的签名和项目路径，原生组件不变时保留现有应用。
+
+如需更新 Swift 程序、应用权限配置或从旧的内置界面切换到项目界面，请先退出控制台，再运行 `bash scripts/build_macos_app.sh --replace-native`。本机临时签名的身份会随应用内容变化，macOS 可能再次询问权限。可通过 `VOICE_MEMORY_SIGN_IDENTITY` 指定已安装的开发者签名身份。仅需构建包含界面资源的应用时，使用 `--build-only`，不会修改已安装版本。
 
 ## 常见问题
 

@@ -341,3 +341,49 @@ dialog .checks small{display:block}
 #enrolledSpeakersWrap th:last-child{text-align:right;padding-right:15px}
 #flow[data-stage=knowledge] span:last-child{background:var(--accent);color:#fff}
 #searchWindow .activeHit{box-shadow:inset 3px 0 #2999ae}
+
+#panel-system .card .switch {gap:10px;flex-wrap:wrap}
+#panel-system details[open] summary {margin-bottom:8px}
+#panel-system .powerDivider {height:1px;background:var(--line);margin-top:15px}
+#panel-system #scheduleTimeButton {display:flex;width:100%;padding:10px 12px;background:#eff8fc;border-color:#cee8f2;color:#145775}
+#scheduleTimes {font-size:17px;font-weight:650;font-variant-numeric:tabular-nums;white-space:normal;overflow-wrap:anywhere}
+#panel-system .scheduleReport:not(:empty) {font-size:12px;line-height:1.6;padding:8px 11px;background:#f2f6f8;border-radius:8px}
+#panel-system .batteryTrend:not(:empty) {display:flex;align-items:flex-end;gap:3px;height:34px;margin:4px 0 18px;color:var(--muted);font-size:12px}
+.batteryTrend span {align-self:center;margin-right:auto}
+.batteryTrend i {width:6px;background:#2094ac;border-radius:3px;display:block}
+#quietTimes {justify-content:flex-end;font-size:13px}
+#quietTimes input {width:110px}
+#findHelp ol {font-size:13px;padding-left:20px;line-height:1.7;color:var(--ink)}
+#findHelp li+li {margin-top:7px}
+
+.recordRow{position:relative}
+.recordRow:has(.recordDelete) .record-title{padding-right:26px}
+.recordDelete{position:absolute;right:6px;top:8px;width:28px;height:28px;border-radius:7px;display:grid;place-items:center;color:var(--muted);opacity:0;transition:opacity .14s,background .14s}
+.recordRow:hover .recordDelete,.recordRow:focus-within .recordDelete,.record.selected+.recordDelete{opacity:1}
+.recordDelete:is(:hover,:focus-visible){color:#b1312a;background:#ffeae7}
+.recordDelete .ico{height:16px;width:16px}
+@media (hover:none){.recordDelete{opacity:1}}
+.eraseMore{margin-top:18px}
+.erasePanel{font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.erasePanel ul{padding:0;list-style:none;max-height:28vh;overflow:auto;background:var(--wash);border-radius:10px}
+.erasePanel li{padding:10px 14px;font-weight:550}
+.erasePanel li+li{border-top:1px solid var(--line)}
+.erasePanel small,.eraseMeta{display:block;color:var(--muted);font-size:12px;font-weight:400}
+.eraseWarning{color:#ac3730}
+
+dialog label.eraseText{display:flex;flex-direction:row;align-items:center;cursor:pointer}
+dialog label.eraseText input{width:16px;height:16px;accent-color:#af392f;flex:none}
+#modalForm .eraseConfirm{background:#b63930;color:white;transition:none}
+#modalForm .eraseConfirm:hover{background:#a62e25}
+.verifyAudio{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-top:16px;font-size:13px}
+.verifyAudio strong{font-weight:560}
+.verifyAudio span,.voiceSample small{display:block;margin:4px 0;color:var(--muted);font-size:12px;line-height:1.55}
+.verifyAudio button{flex:none}
+.reviewReport,.voiceHint{background:var(--wash);color:var(--deep);font-size:12px;border-radius:7px}
+.reviewReport{margin-bottom:14px;padding:9px 12px;line-height:1.6;font-variant-numeric:tabular-nums}
+.voiceHint{display:inline-block;margin:0 6px 5px 0;padding:4px 8px;font-weight:560}
+#voiceCandidates:not(:empty){border-top:1px solid var(--line);margin-top:18px;padding-top:15px}
+#voiceCandidates h3{margin:0;font-size:14px}
+.voiceSample{margin-top:10px;padding:13px 14px;border-radius:10px;background:#f1f7fa;overflow-wrap:anywhere;font-size:13px}
+.voiceSample .anon-actions{margin-top:10px}
+.voiceSample .btn,.anon-actions .btn{font-size:12px;min-height:29px;padding:5px 10px}

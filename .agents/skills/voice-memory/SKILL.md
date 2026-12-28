@@ -10,7 +10,7 @@ description: >-
 
 先区分用户是要查阅旧资料、试用、处理个人录音，还是排查同步问题。列出已有结果或解释方案时直接读相关文档，只有需要处理录音时才运行批处理。
 
-控制台是可选组件。基础版可直接运行转写、回听和定时脚本。使用蓝牙接收或调用下文的会话接口时，先确认项目已安装 NotePin 依赖。控制台和命令行接收程序只需运行一个。
+控制台是可选组件。基础版可直接运行转写、回听和定时脚本。使用蓝牙接收或调用下文的会话接口时，先确认项目已安装 NotePin 依赖。控制台和命令行接收程序只需运行一个。仅升级命令行工具时不构建或替换 macOS 应用。
 
 ## 整理新会话并更新 Voice Memory
 
@@ -29,6 +29,12 @@ description: >-
 
 应用会在 Mac 上自动接收和转写已开启自动同步的胶囊录音。启用 Antigravity 自动整理后，应用会通过 CLI 整理新逐字稿并写回会话。先检查已有结果，避免重复整理。个人知识库中带有 #录音经验 的条目记录单次经历，后续结合其他独立案例再判断能否归纳为规律。未启用时，应用先展示原文摘录。禁止在未经用户授权时将录音或文字提交给其他服务。
 
+## 隐性知识资料命名
+
+- 一级标题用“主题｜具体问题、做法或结论”。前半写查询时会用的对象，后半说明打开资料能解决什么问题。日期和来源写在标题下方。
+- 会议纪要保留决定的适用范围，没有定论的事项写成问题。专题写清要解决的问题。录音经验只概括有原话支持的实际做法，例如“文件导入｜按编号逐项核对遗漏”。一次经历在正文注明适用情形。
+- 会话标题概括讨论内容，知识页标题写可复用的做法。先查个人知识库中的命名规范。更新已有资料时，同步修改一级标题、检索别名和目录中的链接文字，保留原路径与引用。
+
 ## 从已有报告继续提问
 
 - 设备选择先读 `docs/wearable-recorder-vs-phone-memory-pm-brief.md`，需要来源时看 `docs/wearable-recorder-vs-phone-memory-full-research.md`。当前软件能力以本项目的 README、实际配置和脚本为准。
@@ -43,14 +49,17 @@ description: >-
 | 目标 | 操作 |
 | --- | --- |
 | 自动接收 NotePin S 录音 | 首次安装运行 `bash scripts/setup_models.sh --notepin`，配对后运行 `.venv/bin/python scripts/watch_notepin.py` |
-| 安装可选的 macOS 控制台 | 运行 `bash scripts/setup_models.sh --console` 后执行 `bash scripts/build_macos_app.sh`（安装至 `/Applications/Voice Memory.app`） |
+| 安装可选的 macOS 控制台 | 运行 `bash scripts/setup_models.sh --console` 后执行 `bash scripts/build_macos_app.sh`。日常更新界面和 Python 程序后退出并重新打开应用即可。替换原生应用可能需要重新授权 |
+| 单独检查 Apple 本地录音 | 在已授权的 Voice Memory 中选择「更多 → Apple 本地录音 → 检查读取」。查看最近检查时间和解码结果，检查时不触发导入或转写 |
 | 体验转写和批注保护 | `.venv/bin/python scripts/demo.py`，使用合成普通话和临时目录 |
 | 查看现有录音来源 | `.venv/bin/python scripts/sync_voice_memos.py --list` 或 `.venv/bin/python scripts/sync_openpin.py --list` |
 | 迁移 Open Pin 已有的配对 | `.venv/bin/python scripts/watch_notepin.py --migrate-open-pin` |
 | 处理最近一次录音 | `.venv/bin/python scripts/run_batch.py --latest` |
 | 按配置处理待办录音 | `.venv/bin/python scripts/run_batch.py` |
 | 按原话时间回听 | 在 `Voice Memory.app` 逐字稿界面点击任意时间戳原生回听，或 `.venv/bin/python scripts/clip_audio.py "episodes/实际文件名.md" 15:42:30 --duration 25` |
-| 检查定时任务 | `bash scripts/install_schedule.sh status` |
+| 检查定时任务 | `bash scripts/install_schedule.sh status`。启用后的新配置预设每天 20:30，现有项目以实际配置为准 |
+| 设置定时任务 | 修改 `batch_schedule_times` 后运行 `bash scripts/install_schedule.sh install`。使用 `uninstall` 关闭。没有正在运行的命令行接收程序且未安装本项目控制台时，只处理本机已有文件 |
+| 核对删除范围 | 在控制台「全部会话」中查看共享同一份原音的会话，按用户选择保留或删除关联文字。不要将纠正姓名、忽略声音或删除声纹档案当作删除原音的授权 |
 
 首次自动导入默认回看 24 小时，后续按已导入记录处理。使用 `--latest` 找不到录音时，检查 Mac 上的文件是否下载完成、来源权限和导入记录。不要自行扩大日期范围。只有用户要求补录时，才对指定来源使用 `--sync --since YYYY-MM-DD`。上一次中断的任务可能一并恢复。
 
@@ -70,4 +79,4 @@ description: >-
 - 讲座和实操课程单独整理。个人独白与日常交谈写入 `ramblings/`，保留推理过程和时间。日程或说话人信息不足时，检查待确认状态，不自行丢弃录音。
 - 原音默认永久保留 (`"raw_audio_keep_days": "forever"`)，供回听核实与未来多模态模型分析。程序绝不自动删除 Apple 语音备忘录源文件，默认也不删除 NotePin S 硬件内录音。不要为处理一次任务改变自动删除选项。
 - 用户明确要求且相关人员同意后，才可执行 `speaker_cli.py confirm` 或 `enroll`。未确认身份的发言保留为「未标记说话人」。不登记外部讲师、路人或偶然录入的声音。不能根据日程名单直接推断发言者。
-- 自动匹配采用配置中的相似度和领先幅度，默认分别为 0.64 和 0.03。不同麦克风可用单人样本分别登记，遇到多人重叠或嘈杂环境优先回听。
+- 自动匹配采用配置中的相似度和领先幅度，默认分别为 0.64 和 0.03。点击「这是我」只修改本场姓名，最后一次标注 30 秒后自动复查待确认声音。复查建议需用户核对。补充长期声纹前单独征求用户确认，保留已有的本人样本。用户连续点击「这是我」时无需启动整批转写。检查复查结果可在控制台选择「声纹管理 → 立即复查」。

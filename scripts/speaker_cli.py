@@ -95,8 +95,8 @@ def _save_speaker_embedding(
         entry = speakers[name]
         protos: List[List[float]] = entry.get("prototypes") or [entry["centroid"]]
         protos.append(_l2_norm(new_vec))
-        # 最多保留最近 5 个不同场次原型（兼顾近场与会议室远场音色），并更新均值中心
-        protos = protos[-5:]
+        if name != "我" and "（我）" not in name:
+            protos = protos[-5:]
         mean_vec = _l2_norm(np.mean(np.asarray(protos, dtype=np.float32), axis=0).tolist())
         entry["centroid"] = mean_vec
         entry["prototypes"] = protos

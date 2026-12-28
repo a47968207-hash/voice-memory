@@ -106,6 +106,7 @@
     close:"M6 6 18 18M18 6 6 18", arrow:"M5 12h14m-6-6 6 6-6 6",
     clock:"M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2",
     note:"M5 3h14v12l-6 6H5ZM13 21v-6h6M9 8h6M9 12h3",
+    trash:"M3 6h18M9 6V3h6v3M5 6l1 14q0 1 1 1h10q1 0 1-1l1-14M10 10v7M14 10v7",
     file:"M3 5h7l2 3h9v12H3Z"
   };
   const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true" class="ico ${name}"><path d="${paths[name]}"/></svg>`;
@@ -143,27 +144,88 @@
     if(tab==="knowledge") renderDocs();
     updateAudio(state.audioState);
   }
+  const checkedTime = iso => iso ? iso.slice(5,10)+" "+iso.slice(11,16)+" · " : "";
+  function renderAppleCheck(){
+    const r=state.appleCheck||{}, last=state.auto?.sources||{};
+    const active=r.status==="running";
+    const newerFailure=!active&&last.apple==="permission_denied"&&last.checked_at>(r.checked_at||"");
+    const messages={
+      running:r.local?`正在检查 ${r.checked} / ${r.local} 份录音`:"正在读取录音目录…",
+      disabled:"已停用 Apple 录音来源",
+      permission_denied:"请在「隐私与安全性」中核对 Voice Memory 的访问权限",
+      dir_not_found:"未找到本机语音备忘录目录",missing_file:"请检查录音文件和 FFmpeg 是否可用",
+      error:"检查失败，请稍后重试"
+    };
+    let message=messages[r.status]||"只检查读取情况，不导入或转写";
+    if(["ok","partial"].includes(r.status)){
+      message=r.local?`本地 ${r.decoded} / ${r.local} 份可读取`:"本地暂无录音";
+      if(r.short)message+=`，其中 ${r.short} 份时长偏短`;
+      if(r.listed>r.local)message+=`，另有 ${r.listed-r.local} 份未在本地找到`;
+    }
+    $("appleReport").textContent=newerFailure?messages.permission_denied:checkedTime(r.checked_at)+message;
+    $("appleVerify").disabled=active;
+    $("appleVerify").textContent=active?"检查中…":"检查读取";
+  }
+  function renderPower(){
+    renderAppleCheck();
+    const a=state.auto,c=a.options||{},quick=c.mode==="instant";
+    const mode=quick?"即时模式":"智能模式";
+    $("modeLabel").textContent=mode;
+    $("autoLabel").textContent=mode+" · 录完即转写";
+    $("autoHint").textContent=a.enabled?(quick?"保持蓝牙连接，频繁检查录音状态。":"监听胶囊按键通知，录完后通过蓝牙接收并处理。"):state.system?.schedule?.enabled?"目前仅在设定时间自动同步。":"已关闭自动接收，可手动同步。";
+    $("networkHint").textContent=state.system?.schedule?.enabled?"蓝牙补取遗漏录音，同时检查 Apple 本地录音，自动去重。":"定时任务已关闭。";
+    $("phonePause").textContent=a.phone_until?"恢复 Mac 接收 · "+new Date(a.phone_until*1000).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})+" 自动结束":"暂停 Mac 连接 10 分钟";
+    if(a.phone_until)$("autoHint").textContent="已为 iPhone 暂停连接，在 Apple 查找设置中可提前恢复。";
+    const conflict=!!a.pairing_conflict&&!state.device?.connected&&!a.phone_until;
+    show("pairingConflict",conflict);
+    if(conflict)$("autoHint").textContent="胶囊配对冲突，暂停接收新录音。请查看下方的 NotePin S 配对说明。";
+    $("scheduleReport").textContent=a.scheduled?a.message:a.report||"";
+    for(const el of document.querySelectorAll("[data-pref]")){
+      const v=c[el.dataset.pref];
+      if(v===undefined || (el.type==="time" && el===document.activeElement))continue;
+      if(el.type==="checkbox")el.checked=v;else el.value=String(v);
+    }
+    for(const [id,hidden] of Object.entries({quietTimes:!c.night,intervalRow:quick,idleRow:quick})){
+      $(id).classList.toggle("hidden",hidden);
+    }
+    const history=(a.readings||[]).slice(-24);
+    $("batteryTrend").innerHTML=c.history&&history.length>1?
+      '<span>近期电量</span>'+history.map(x=>'<i style="height:'+Math.max(2,Math.round(x.battery*0.28))+'px" title="'+esc(new Date(x.at*1000).toLocaleString("zh-CN")+" · "+x.battery+"%")+'"></i>').join(""):"";
+  }
   function renderDeviceSummary(){
     const d=state.device, a=state.auto;
     $("devDot").classList.toggle("online",!!d.connected);
     $("battery").textContent=d.connected && d.battery!=null?d.battery+"%":"";
-    $("devMetaText").textContent=(a.enabled||a.scheduled) ? a.message : d.connected?"已连接":"未连接";
+    const schedule=state.system?.schedule;
+    const waiting=schedule?.enabled?"每天 "+schedule.times.join(" / "):"手动同步";
+    $("devMetaText").textContent=a.phone_until?"已为 iPhone 暂停":(a.enabled||a.scheduled)?a.message:d.connected?"已连接":waiting;
+    renderPower();
     $("btnSidebarConnect").textContent=d.connected?"刷新":"连接";
+    for(const id of ["btnSidebarConnect","btnSysConnect","btnSysBleSync","btnSysWifiSync","btnSysDisconnect"]){
+      $(id).disabled=!!a.phone_until||a.scheduled||a.phase==="receiving";
+    }
     $("autoSync").checked=$("autoSyncMore").checked=!!a.enabled;
     $("login").checked=!!a.login;
-    $("activity").textContent=a.enabled && ["recording","finishing","transcribing","receiving"].includes(a.phase)?a.message:"";
+    $("activity").textContent=(a.enabled||a.scheduled) && ["recording","finishing","transcribing","receiving"].includes(a.phase)?a.message:"";
     $("btnRunBatch").disabled=!!a.transcribing;
-    $("btnSidebarSync").disabled=!!a.transcribing || a.phase==="receiving";
+    $("btnSidebarSync").disabled=!!a.phone_until||a.scheduled||!!a.transcribing||a.phase==="receiving";
     renderDeviceSettings();showOrganization();
   }
   function renderDeviceSettings(){
     const d=state.device,a=state.auto;
+    const last=a.readings?.at(-1);
+    const when=last?new Date(last.at*1000).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}):"";
+    const find=d.connected?d.find_my_enabled:last?.find_my;
+    const findButton=$("btnToggleFindMy");
+    findButton.disabled=!d.connected||find==null||a.scheduled||!!a.phone_until;
+    findButton.textContent=!d.connected?"连接后管理 Apple 查找":find?"关闭 Apple 查找":"开启 Apple 查找";
     const paired=d.serial_tail ? "尾号 "+d.serial_tail : "未配对";
     $("systemDeviceDetail").innerHTML=kv([
       ["配对设备",paired],["蓝牙",d.connected ? (d.is_recording?"录音中":"已连接"):"未连接"],
-      ["设备电量",d.connected && d.battery!=null?d.battery+"%":"暂无数据"],
+      ["设备电量",d.connected && d.battery!=null?d.battery+"%":last?last.battery+"% · "+when:"暂无数据"],
       ["固件版本",d.firmware_version || "暂无数据"],
-      ["Apple 查找",d.find_my_enabled==null?"暂无数据":d.find_my_enabled?"已开启":"已关闭"],
+      ["胶囊的查找开关",find==null?"连接后读取":(find?"已开启":"已关闭")+(d.connected?"":" · 上次读取")],
+      ["Apple 账户绑定","请在「查找 → 物品」确认"],
       ["上次自动处理",a.last_run?.replace("T"," ")||"暂无记录"]
     ]);
   }
@@ -244,13 +306,14 @@
       const excerpt=q&&idx>=0 ? (idx>10?"…":"")+x.search_text.slice(Math.max(0,idx-10),idx+38) : "";
       const head=day!==x.date?`<div class="day">${esc(dateLabel(x.date))}</div>`:"";
       day=x.date;
-      return head+`<button class="record ${keyOf(x)===state.selected?"selected":""}" data-record="${esc(keyOf(x))}">
+      const canDelete=!!x.raw_audio_exists&&(x.episode_filename||x.item_type==="processed_audio_only"&&x.transcribe_status==="skipped");
+      return head+`<div class="recordRow"><button class="record ${keyOf(x)===state.selected?"selected":""}" data-record="${esc(keyOf(x))}">
         <div class="record-title">${mark(x.title,q)}</div>
         ${excerpt?`<div class="excerpt">${mark(excerpt,q)}</div>`:""}
         <div class="meta">${x.category?`<span class="tag ${typeClass(x.category)}">${esc(x.category)}</span>`:""}
           <span>${esc(x.wall_start.slice(11,16))}</span>${lengthOf(x)?`<span>${fmtSec(lengthOf(x))}</span>`:""}
           <span class="right">${hasLinks(x)?icon("link"):""}${status(x)}</span>
-        </div></button>`;
+        </div></button>${canDelete?`<button class="recordDelete" data-erase="${esc(keyOf(x))}" aria-label="删除整份原音 · ${esc(x.title)}" title="删除整份原音">${icon("trash")}</button>`:""}</div>`;
     }).join("");
     if(old!==state.selected||oldQuery!==q||force===true)openSession(state.selected,old!==state.selected||oldQuery!==q);
     if(old!==state.selected||oldQuery!==q)box.scrollTop=0;
@@ -395,11 +458,43 @@
         return saveSession(x,{links:[...links,...x.manual_links.filter(k=>x.links[k]!=="手动关联")]});
       }:null);
   }
+  async function eraseRecording(key){
+    const item=state.recordings.find(x=>keyOf(x)===key);
+    if(!item)throw new Error("会话已变化，请刷新列表");
+    const info=await rpc("recordings.deletePreview",{key});
+    const names=info.sessions.length?info.sessions:[item];
+    const rows=names.map(x=>`<li>${esc(x.title)}<small>${esc(x.date||x.wall_start)}</small></li>`).join("");
+    modal("删除整份原音？",`<div class="erasePanel">
+      <p class="eraseMeta">${esc(sourceName(item))} · ${esc(info.start)} · ${fmtBytes(info.bytes)}</p>
+      <p>${esc(info.scope)}</p>
+      ${info.sessions.length>1?`<strong>以下 ${info.sessions.length} 条会话共用这份原音</strong>`:""}
+      <ul>${rows}</ul>
+      ${info.sessions.length?`<label class="eraseText"><input type="checkbox" id="eraseText" checked>同时删除关联会话、逐字稿、摘要和会话内心得</label>`:""}
+      <p>${esc(info.kept)}</p>
+      <p class="eraseWarning">删除后无法在应用内撤销。</p>
+      </div>`,async()=>{
+        if(state.audioState.playing||state.audioState.paused){
+          if(info.sessions.some(x=>x.key===state.audioState.episode_filename)||!state.audioState.episode_filename)
+            await postNative({kind:"audio",action:"stop"});
+        }
+        const keep_text=$("eraseText")?.checked===false;
+        const result=await rpc("recordings.delete",{key,token:info.token,confirmed:true,keep_text});
+        state.ticket++;
+        await reloadAll(false);
+        toast(result.message,result.warning?"error":"");
+      },"确认删除整份原音");
+    const submit=$("modalForm").querySelector('[type="submit"]');
+    submit.classList.add("eraseConfirm");
+    if($("eraseText"))$("eraseText").onchange=()=>{submit.textContent=$("eraseText").checked?"确认删除原音和会话":"只删除整份原音";};
+    if($("eraseText"))$("eraseText").onchange();
+    $("modalForm").querySelector(".end [data-dismiss]").focus();
+  }
   function sessionMore(x){
     const sync={disabled:"同步已关闭",synced:"已同步",not_synced:"待同步",handwritten_preserved:"已保留批注",conflict_pending_merge:"待合并",local_only:"仅本机",duplicate_backup:"备用录音"};
     modal("会话文件",`<div class="kv">${kv([["原音",stored(x)],["原始文件",fmtBytes(x.raw_audio_bytes)],["Obsidian",sync[x.obsidian_status]||"暂无记录"]])}</div>
       <div class="flex"><button class="btn" type="button" data-reveal-rel="episodes/${esc(x.episode_filename)}">${icon("file")}定位逐字稿</button>
-      ${x.raw_audio_exists?`<button class="btn" type="button" data-reveal-rel="${esc(x.raw_audio_rel)}">定位原音</button>`:""}</div>`);
+      ${x.raw_audio_exists?`<button class="btn" type="button" data-reveal-rel="${esc(x.raw_audio_rel)}">定位原音</button>`:""}</div>
+      ${x.raw_audio_exists?`<button type="button" class="btn danger eraseMore" data-erase="${esc(x.episode_filename)}">${icon("trash")}删除整份原音</button>`:""}`);
   }
   const isCurrentAudio=()=>state.currentEpisode&&state.currentEpisode.episode_filename===state.audioState.episode_filename&&(state.audioState.playing||state.audioState.paused);
   async function playAt(x,offset){
@@ -684,6 +779,7 @@
         show("consentRow",v!=="0"&&$("learn").checked);}
     };
     $("who").onchange=()=>{if(!known){$("consent").checked=false;$("learn").checked=false;}update();};
+    if(!known&&a.suggestion&&names.includes(a.suggestion))$("who").value=String(names.indexOf(a.suggestion));
     if(known&&a.placeholder===me)$("who").value=names.length>1?"1":"new";
     if(!known)$("learn").onchange=update;
     update();
@@ -703,7 +799,7 @@
   }
   async function schedule(enabled,times){
     const res=await rpc("schedule.save",{enabled,times});
-    state.system.schedule=res.schedule;renderSchedule();toast(enabled?"定时转写已开启":"定时转写已关闭");
+    state.system.schedule=res.schedule;renderSchedule();renderDeviceSummary();toast(enabled?"定时转写已开启":"定时转写已关闭");
   }
   function renderSchedule(){
     const s=state.system.schedule;
@@ -719,8 +815,33 @@
     if(a.active&&!state.auto.transcribing)$("activity").textContent=a.message;
   }
   function bindExtras(){
+    $("appleVerify").onclick=safe(async()=>{
+      $("appleVerify").disabled=true;
+      try{state.appleCheck=await rpc("apple.verify");}finally{renderAppleCheck();}
+    });
+    $("reviewNow").onclick=safe(async()=>{
+      state.speakers.review=await rpc("speakers.review");
+      state.speakers.candidates=[];
+      for(const item of state.speakers.anonymous_clusters)delete item.suggestion;
+      renderSpeakers();
+    });
     $("dateButton").onclick=chooseDates;$("openSearch").onclick=searchSessions;
     $("scheduleTimeButton").onclick=editSchedule;
+    $("phonePause").onclick=safe(async()=>{
+      state.auto=await rpc("device.phone",{pause:!state.auto.phone_until});
+      if(state.auto.phone_until)state.device.connected=false;
+      renderDeviceSummary();
+    });
+    for(const el of document.querySelectorAll("[data-pref]")){
+      el.onchange=safe(async()=>{
+        const value=el.type==="checkbox"?el.checked:el.hasAttribute("data-number")?Number(el.value):el.value;
+        el.disabled=true;
+        try{
+          state.auto=await rpc("auto.preferences",{[el.dataset.pref]:value});
+          toast("已保存连接设置");
+        }finally{el.disabled=false;el.blur();renderDeviceSummary();}
+      });
+    }
     $("scheduleOn").onchange=safe(async e=>{try{await schedule(e.target.checked,state.system.schedule.times);}finally{renderSchedule();}});
     for(const [key,id] of Object.entries({enabled:"organizeOn",model:"aiModel",knowledge:"knowledgeOn",apple:"appleOn"})){
       $(id).onchange=safe(async e=>{
@@ -743,7 +864,7 @@
       $(id).onchange=safe(async e=>{
         try{
           state.auto=await rpc(id==="login"?"auto.login":"auto.set",{enabled:e.target.checked});
-          toast(id==="login"?(state.auto.login?"登录时将在后台启动":"已取消登录时启动"):state.auto.enabled?"已开启自动同步与转写":"已暂停自动同步");
+          toast(id==="login"?(state.auto.login?"登录时将在后台启动":"已取消登录时启动"):state.auto.enabled?"已开启录完即转写":"已关闭录完即转写");
         }finally{renderDeviceSummary();}
       });
     }
@@ -794,6 +915,7 @@
     document.body.addEventListener("click",safe(async e=>{
       const b=e.target.closest("button");if(!b)return;
       const d=b.dataset,x=state.currentEpisode;
+      if(d.erase)await eraseRecording(d.erase);
       if(d.record)await openSession(d.record);
       if(d.doc){
         if(state.activeTab!=="knowledge")$("docKind").value=$("queryDocs").value="";
@@ -825,7 +947,7 @@
   async function reloadAll(notify){
     try {
       const data=await rpc("dashboard.bootstrap");
-      Object.assign(state,{device:data.device,auto:data.auto,organizer:data.organizer,speakers:data.speakers,hotwords:data.hotwords,system:data.system});
+      Object.assign(state,{device:data.device,auto:data.auto,appleCheck:data.apple_check,organizer:data.organizer,speakers:data.speakers,hotwords:data.hotwords,system:data.system});
       await reloadLibrary(data.recordings);
       renderSystem();renderDeviceSummary();renderSpeakers();renderHotwords();
       if(notify)toast("已刷新");
@@ -835,20 +957,64 @@
     if(!state.polling){
       state.polling=true;
       try{
-        const {auto,device,organizer}=await rpc("auto.get");
+        const {auto,device,organizer,apple_check,review}=await rpc("auto.get");
+        state.appleCheck=apple_check;
+        const voicesChanged=review&&(review.revision!==state.speakers.review?.revision||review.state!==state.speakers.review?.state);
         const changed=auto.change!==state.auto.change||state.organizer?.active!==organizer?.active;
         state.organizer=organizer;
         state.auto=auto;state.device=device;renderDeviceSummary();
-        if(changed){await reloadLibrary();if(!document.querySelector("#panel-speakers input:focus")){state.speakers=await rpc("speakers.list");renderSpeakers();}}
+        if(changed)await reloadLibrary();
+        if((changed||voicesChanged)&&!document.querySelector("#panel-speakers input:focus")){
+          state.speakers=await rpc("speakers.list");renderSpeakers();
+        }
       }catch(e){$("devMetaText").textContent="等待重新连接";}
       finally{state.polling=false;}
     }
+  }
+
+  function renderReview(sp){
+    const r=sp.review||{};
+    $("reviewNow").disabled=r.state==="running";
+    const labels={waiting:"等待复查 · 可随时继续标注",running:"正在本机比对声音…",error:"未能完成复查，请检查本机模型后重试。"};
+    let message=labels[r.state]||"建议仅供试听核对，确认后才会修改姓名。";
+    if(r.state==="done"){
+      message=checkedTime(r.checked_at)+(r.pending?`已比对 ${r.checked} 组 · ${r.count} 条建议`:"没有待确认的声音");
+      if(r.checked<r.pending)message+=` · ${r.pending-r.checked} 组缺少可用语音`;
+    }
+    $("reviewReport").textContent=message;
+    const choices=sp.candidates||[];
+    $("voiceCandidates").innerHTML=choices.length?`<h3>可补充的本人片段</h3>
+      <p>来自你在不同录音中确认过的相似声音。请先试听，确认只有你在说话。</p>`+
+      choices.map(x=>`<div class="voiceSample">
+        <strong>${esc(x.episode_title)}</strong>
+        <small>${esc(x.date)}　${esc(x.sample_wall_time)} · 有效人声 ${x.speech_seconds} 秒</small>
+        <div class="anon-actions">
+          <button class="btn" data-play-ep="${esc(x.episode_filename)}" data-play-off="${x.sample_offset_sec}" data-play-dur="${x.sample_duration_sec}" data-play-title="${esc(x.episode_title)}">${icon("play")}试听</button>
+          <button class="btn" data-candidate="${esc(x.key)}">补充到本人声纹</button>
+          <button class="btn text" data-dismiss-sample="${esc(x.key)}">忽略片段</button>
+        </div></div>`).join(""):"";
+  }
+
+  function confirmSample(key,save){
+    const item=state.speakers.candidates?.find(x=>x.key===key);
+    if(!item)return;
+    const revision=state.speakers.review.revision;
+    modal(save?"补充本人声纹":"忽略这段声音",`<p>${esc(item.episode_title)}<br>${esc(item.date)}　${esc(item.sample_wall_time)}</p>
+      <p>${save?"仅将这段试听中的有效人声加入你的长期档案。已有样本和历史姓名都会保留。":"以后复查时不再使用这个片段。已确认的姓名和长期声纹会保留。"}</p>
+      ${save?'<label class="checks"><input type="checkbox" id="onlyMe" required>我已试听，确认只有我在说话</label>':""}`,
+      async()=>{
+        if(save&&!$("onlyMe").checked)throw Error("请先试听并确认声音");
+        await rpc("speakers.reviewAction",{key,revision,action:save?"save":"dismiss",confirmed:true});
+        toast(save?"已补充本人声纹，保留原有样本":"已忽略这个片段");
+        await reloadAll(false);
+      },save?"确认补充":"确认忽略");
   }
 
   function renderSpeakers() {
     const sp = state.speakers || {};
     const enrolled = sp.enrolled_speakers || [];
     const anons = sp.anonymous_clusters || [];
+    renderReview(sp);
 
 
     document.getElementById("selfSpeakerName").textContent = sp.self_display_name || "我";
@@ -905,6 +1071,7 @@
           <div class="anon-card" data-anon-idx="${idx}">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
               <div>
+                ${a.suggestion?`<span class="voiceHint">可能是${a.suggestion===sp.self_display_name?"本人":esc(a.suggestion)}</span>`:""}
                 <strong>${esc(a.placeholder)}</strong>
                 <span style="font-size:12px; color:var(--text-muted);"> · ${esc(a.date)} 《${esc(a.episode_title)}》</span>
               </div>
@@ -917,7 +1084,7 @@
                   ? `<button class="btn btn-xs btn-secondary" data-play-ep="${esc(a.episode_filename)}" data-play-off="${a.sample_offset_sec}" data-play-dur="${a.sample_duration_sec}" data-play-title="${esc(a.episode_title)} · ${esc(a.placeholder)}">▶ 试听原音 (${a.sample_duration_sec}s)</button>`
                   : ""
               }
-              <button class="btn btn-xs primary" data-iam="${idx}" title="仅标注本次会话，不修改声纹">这是我</button>
+              <button class="btn btn-xs primary" data-iam="${idx}" title="只修改本场姓名，稍后复查待确认的声音">这是我</button>
               <button class="btn btn-xs" data-assign="${idx}">选择或新增人员</button>
               <button class="btn btn-xs btn-ghost" data-anon-ignore="${idx}">忽略</button>
             </div>
@@ -1161,6 +1328,8 @@
         return;
       }
 
+      const choice=e.target.closest("[data-candidate],[data-dismiss-sample]");
+      if(choice)return confirmSample(choice.dataset.candidate||choice.dataset.dismissSample,!!choice.dataset.candidate);
       const voice=e.target.closest("[data-manage-voice],[data-iam],[data-assign]");
       if(voice){
         const {manageVoice:name,iam,assign}=voice.dataset;
@@ -1170,7 +1339,7 @@
         voice.disabled=true;
         try{
           await rpc("speakers.renameEpisodeOnly",{episode_filename:a.episode_filename,placeholder:a.placeholder,real_name:state.speakers.self_display_name});
-          toast("已标为本人，原声纹不变");await reloadAll(false);
+          toast("已标为本人，30 秒后复查。长期声纹未改动");await reloadAll(false);
         }catch(err){toast(err.message,"error");}finally{voice.disabled=false;}
         return;
       }
@@ -1250,7 +1419,9 @@
     // System & NotePin controls
     document.getElementById("btnSysConnect").addEventListener("click", handleConnectNotePin);
     document.getElementById("btnSysBleSync").addEventListener("click", () => handleSyncNotePin("ble"));
-    document.getElementById("btnSysWifiSync").addEventListener("click", () => handleSyncNotePin("wifi_manual"));
+    $("btnSysWifiSync").onclick=()=>modal("切换到胶囊热点？",
+      "<p>快传会中断 Mac 当前的 Wi-Fi，结束后可能需要手动重新连接。日常自动同步只用蓝牙。</p>",
+      ()=>handleSyncNotePin("wifi_manual"),"继续快传");
     document.getElementById("btnSysDisconnect").addEventListener("click", async () => {
       try {
         await rpc("device.disconnect");
@@ -1262,10 +1433,12 @@
         toast("断开失败：" + err.message, "error");
       }
     });
-    document.getElementById("btnToggleFindMy").addEventListener("click", async () => {
-      const target = !(state.device.find_my_enabled === true);
+    async function toggleFindMy(){
+      if(!state.device.connected||state.device.find_my_enabled==null)return;
+      const target = !state.device.find_my_enabled;
       try {
         const res = await rpc("device.setFindMy", { enabled: target });
+        if(res.find_my_enabled==null)throw new Error("未能回读开关状态");
         state.device.find_my_enabled = res.find_my_enabled;
         renderSystem();
         toast(
@@ -1275,7 +1448,13 @@
       } catch (err) {
         toast("设置 Find My 失败：" + err.message, "error");
       }
-    });
+    }
+    $("btnToggleFindMy").onclick=()=>{
+      const closing=state.device.find_my_enabled===true;
+      modal(closing?"关闭胶囊的查找开关？":"开启胶囊的查找开关？",
+        closing?"<p>关闭后可能无法定位胶囊。需要配对时，请使用上方的 iPhone 设置指引。</p>":"<p>开启后仍需在 iPhone 的「查找」中注册物品。</p>",
+        toggleFindMy,closing?"关闭开关":"开启开关");
+    };
     document.getElementById("btnMigrateOpenPin").addEventListener("click", async () => {
       try {
         const res = await rpc("device.migrateOpenPin");

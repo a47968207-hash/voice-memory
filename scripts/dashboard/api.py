@@ -43,7 +43,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import glossary
-from dashboard import library, autosync, organize, scheduler
+from dashboard import library, autosync, organize, scheduler, recording_delete, apple_check, voice_review
 import obsidian_sync  # noqa: E402
 import run_batch  # noqa: E402
 import speaker_cli  # noqa: E402
@@ -143,7 +143,10 @@ def _validate_episode_path(episode_filename: str) -> Path:
     name = str(episode_filename or "").strip()
     if not name or "/" in name or "\\" in name or ".." in name or not name.endswith(".md"):
         raise ValueError(f"非法的切片文件名: {episode_filename}")
-    p = (VAULT_ROOT / "episodes" / name).resolve()
+    path = VAULT_ROOT / "episodes" / name
+    if path.is_symlink():
+        raise ValueError("请从会话列表选择原始逐字稿")
+    p = path.resolve()
     ep_root = (VAULT_ROOT / "episodes").resolve()
     if p.parent != ep_root or not p.exists():
         raise FileNotFoundError(f"未找到逐字稿切片: {name}")
@@ -353,6 +356,7 @@ def api_recordings_list() -> Dict[str, Any]:
                     "preview_text": preview_txt,
                     "obsidian_status": obs_st,
                     "meeting_doc": mt_rel,
+                    "user_deleted": bool(processed_map.get(auid, {}).get("user_deleted") or sessions.get(epf.name, {}).get("audio_deleted")),
                     "raw_audio_rel": raw_rel,
                     "raw_audio_exists": raw_exists,
                     "raw_audio_bytes": raw_bytes,
@@ -406,8 +410,10 @@ def api_recordings_list() -> Dict[str, Any]:
     if vm_wm > 0:
         st_vm, vm_items = sync_voice_memos.discover_voice_memos()
         if st_vm == "ok":
+            known_names = {v.get("original_filename") for v in vm_synced.values() if isinstance(v, dict)}
             for v in vm_items:
-                if v["uid"] not in vm_synced and v["filename"] not in vm_synced and v["start_ts"] >= vm_wm:
+                if (v["uid"] not in vm_synced and v["filename"] not in vm_synced
+                        and v["filename"] not in known_names and v["start_ts"] >= vm_wm):
                     items.append(
                         {
                             "item_type": "unimported_source",
@@ -880,6 +886,8 @@ def _merge_or_remove(p):
         if p.get("version") != library.version(people[source]):
             raise ValueError("声纹样本已变化，请刷新后再试")
         _backup_config_file(VOICEPRINTS_PATH, "voiceprints")
+        if source == run_batch._resolve_self_display_name(people):
+            (VAULT_ROOT / "config/voice_review.json").unlink(missing_ok=True)
         old = people.pop(source)
         changed = []
         if target:
@@ -887,7 +895,7 @@ def _merge_or_remove(p):
             if p.get("include_samples") is True:
                 import numpy as np
                 samples = (current.get("prototypes") or [current["centroid"]]) + (old.get("prototypes") or [old["centroid"]])
-                current["prototypes"] = samples[-5:]
+                current["prototypes"] = samples if target == run_batch._resolve_self_display_name(people) else samples[-5:]
                 current["centroid"] = speaker_cli._l2_norm(np.mean(current["prototypes"], axis=0).tolist())
                 current["samples_count"] = int(current.get("samples_count", 1)) + int(old.get("samples_count", 1))
                 current["total_seconds"] = round(current.get("total_seconds", 0) + old.get("total_seconds", 0), 1)
@@ -912,7 +920,9 @@ def _merge_or_remove(p):
     return {"ok": True, "episodes": changed}
 
 
-def api_speakers_list() -> Dict[str, Any]:
+def _speaker_catalog():
+    marks = run_batch._safe_read_state(VAULT_ROOT / "config/voice_review.json")
+    marked = []
     vp_db = run_batch._load_voiceprints_db()
     speakers_map: Dict[str, Any] = vp_db.get("speakers") or {}
     state = run_batch._safe_read_state(STATE_PATH)
@@ -935,12 +945,14 @@ def api_speakers_list() -> Dict[str, Any]:
         )
     enrolled.sort(key=lambda x: (0 if x["is_self"] else (1 if x["vip_alert"] else 2), x["name"]))
 
-    # Collect anonymous speaker clusters across recent episodes for safe 3-way action
+    self_name = run_batch._resolve_self_display_name(speakers_map)
     sessions = library.load(VAULT_ROOT)
     anonymous_items: List[Dict[str, Any]] = []
     ep_dir = VAULT_ROOT / "episodes"
     if ep_dir.exists():
-        for epf in sorted(ep_dir.glob("*.md"), reverse=True)[:45]:
+        for epf in sorted(ep_dir.glob("*.md"), reverse=True):
+            if epf.is_symlink():
+                continue
             meta, body = run_batch._parse_frontmatter(epf)
             tier = _infer_episode_tier(meta, epf.stem)
             kind = str(meta.get("episode_kind") or "")
@@ -951,48 +963,101 @@ def api_speakers_list() -> Dict[str, Any]:
             ):
                 continue
             raw_rel = str(meta.get("raw_audio_path") or "")
-            raw_exists = bool(raw_rel and (VAULT_ROOT / raw_rel).exists())
             turns = _parse_dialogue_turns(body)
+            source = library.version(raw_rel)
+            try:
+                audio = _archived_audio(raw_rel)
+                stat = audio.stat()
+                stamp = [stat.st_size, stat.st_mtime_ns, stat.st_ino]
+            except (OSError, ValueError):
+                stamp = None
+            title = library.describe(meta, turns, sessions.get(epf.name, {}))["title"]
+            def clip(turn):
+                token = voice_review.clip_id(epf.name, meta, turns, turn)
+                return {"key": library.version([token, stamp, turn["speaker"]]),
+                        "token": token, "source": source, "index": turn["index"],
+                        "episode_filename": epf.name, "episode_title": title,
+                        "date": str(meta.get("date") or epf.name[:10])[:10],
+                        "placeholder": turn["speaker"], "sample_wall_time": turn["wall_time"],
+                        "sample_offset_sec": turn["offset_sec"], "sample_text": turn["text"][:110],
+                        "sample_duration_sec": min(18.0, turn["est_dur"]), "raw_audio_exists": bool(stamp)}
             by_anon: Dict[str, List[Dict[str, Any]]] = {}
             for idx_t, t in enumerate(turns):
-                if not t["is_anonymous"]:
+                confirmed = t["speaker"] == self_name and epf.name in marks and stamp
+                if not confirmed and not t["is_anonymous"]:
                     continue
-                key_ig = f"{epf.name}::{t['speaker']}"
-                if key_ig in ignored_set:
+                if f"{epf.name}::{t['speaker']}" in ignored_set:
                     continue
-                # Estimate turn end from next turn's start (capped at +22s)
-                nxt_off = turns[idx_t + 1]["offset_sec"] if idx_t + 1 < len(turns) else float(meta.get("raw_offset_end_sec") or (t["offset_sec"] + 8.0))
-                est_dur = max(0.1, min(22.0, nxt_off - t["offset_sec"]))
-                by_anon.setdefault(t["speaker"], []).append({**t, "est_dur": est_dur})
+                nxt = (turns[idx_t + 1]["offset_sec"] if idx_t + 1 < len(turns)
+                       else float(meta.get("raw_offset_end_sec") or (t["offset_sec"] + 8.0)))
+                turn = {**t, "est_dur": max(0.1, min(22.0, nxt - t["offset_sec"]))}
+                if confirmed:
+                    if voice_review.clip_id(epf.name, meta, turns, t) in marks[epf.name]:
+                        marked.append(clip(turn))
+                else:
+                    by_anon.setdefault(t["speaker"], []).append(turn)
 
-            for spk_label, sturns in by_anon.items():
-                best_turn = max(sturns, key=lambda x: len(x["text"]))
-                tot_est_sec = round(sum(x["est_dur"] for x in sturns), 1)
-                anonymous_items.append(
-                    {
-                        "id": f"{epf.name}::{spk_label}",
-                        "episode_filename": epf.name,
-                        "episode_title": library.describe(meta, turns, sessions.get(epf.name, {}))["title"],
-                        "date": str(meta.get("date") or epf.name[:10])[:10],
-                        "tier": tier,
-                        "tier_label": TIER_LABELS.get(tier, tier),
-                        "placeholder": spk_label,
-                        "turns_count": len(sturns),
-                        "estimated_seconds": tot_est_sec,
-                        "sample_wall_time": best_turn["wall_time"],
-                        "sample_offset_sec": best_turn["offset_sec"],
-                        "sample_duration_sec": round(min(18.0, best_turn["est_dur"]), 1),
-                        "sample_text": best_turn["text"][:110],
-                        "raw_audio_exists": raw_exists,
-                    }
-                )
+            for label, group in by_anon.items():
+                best = max(group, key=lambda x: len(x["text"]))
+                anonymous_items.append({
+                    **clip(best), "id": f"{epf.name}::{label}", "tier": tier,
+                    "tier_label": TIER_LABELS.get(tier, tier), "turns_count": len(group),
+                    "estimated_seconds": round(sum(x["est_dur"] for x in group), 1),
+                })
+    return ({"self_display_name": self_name, "enrolled_speakers": enrolled,
+             "anonymous_clusters": anonymous_items}, marked, speakers_map)
 
-    self_name = run_batch._resolve_self_display_name(speakers_map)
-    return {
-        "self_display_name": self_name,
-        "enrolled_speakers": enrolled,
-        "anonymous_clusters": anonymous_items[:80],
-    }
+
+def api_speakers_list():
+    data, marked, people = _speaker_catalog()
+    status, result = _review.results()
+    valid = result.get("profile") == library.version(people)
+    active = {x["key"] for x in marked}
+    data["review"] = status
+    data["candidates"] = [x for x in result.get("candidates", []) if valid and x["key"] in active]
+    for item in data["anonymous_clusters"]:
+        if valid:
+            item["suggestion"] = result.get("suggestions", {}).get(item["key"])
+    data["anonymous_clusters"].sort(key=lambda x: not x.get("suggestion"))
+    return data
+
+
+def _review_embedding(item, engine=None):
+    path = _validate_episode_path(item["episode_filename"])
+    samples = _extract_speaker_waveform_from_episode(
+        path, item["placeholder"], item["sample_offset_sec"], turn_index=item["index"])
+    return _validate_clean_speech_and_extract_embedding(samples, engine=engine)
+
+
+def _compare_voices():
+    data, marked, people = _speaker_catalog()
+    settings = _load_settings()
+    engine = None
+    def embed(item):
+        nonlocal engine
+        if engine is None:
+            engine = run_batch.LocalVoiceEngine(settings)
+        return _review_embedding(item, engine)
+    return voice_review.compare(people, data["self_display_name"], marked,
+                                data["anonymous_clusters"], embed, settings.get("speaker_voiceprint", {}))
+
+
+def _review_action(params):
+    action = params.get("action")
+    if action not in ("save", "dismiss") or params.get("confirmed") is not True:
+        raise ValueError("请先确认如何处理这个片段")
+    with run_batch._batch_lock(wait_seconds=10):
+        data = api_speakers_list()
+        sample = next((x for x in data["candidates"] if x["key"] == params.get("key")), None)
+        if not sample or params.get("revision") != data["review"]["revision"]:
+            raise ValueError("可选片段已变化，请刷新后再试听")
+        if action == "save":
+            emb, seconds = _review_embedding(sample)
+            if not any(x["key"] == sample["key"] for x in api_speakers_list()["candidates"]):
+                raise ValueError("原音或声纹已更新，请重新试听")
+            _save_voiceprint_with_backup(data["self_display_name"], emb, seconds)
+        voice_review.update_marks(VAULT_ROOT, sample["episode_filename"], remove=[sample["token"]])
+    return {"ok": True, "voiceprint_written": action == "save"}
 
 
 def api_speakers_rename_episode_only(episode_filename: str, placeholder: str, real_name: str, turn_index=None) -> Dict[str, Any]:
@@ -1010,10 +1075,20 @@ def api_speakers_rename_episode_only(episode_filename: str, placeholder: str, re
         vp_db = run_batch._load_voiceprints_db()
         clean_name = glossary.canonical_name(clean_name, vp_db.get("speakers", {}))
         is_vip = bool(((vp_db.get("speakers") or {}).get(clean_name) or {}).get("vip_alert"))
+        meta, body = run_batch._parse_frontmatter(epf)
+        turns = _parse_dialogue_turns(body)
+        chosen = [t for t in turns if t["speaker"] == clean_ph and
+                  (turn_index is None or t["index"] == turn_index)]
         changed = _replace_speaker_structured_in_episode(epf, clean_ph, clean_name, is_vip=is_vip, turn_index=turn_index)
         if not changed:
             raise ValueError("姓名未改变或发言已更新，请刷新后检查")
-        meta, _ = run_batch._parse_frontmatter(epf)
+        me = run_batch._resolve_self_display_name(vp_db.get("speakers", {}))
+        if clean_name == me and chosen and chosen[0]["is_anonymous"]:
+            best = max(chosen, key=lambda t: len(t["text"]))
+            voice_review.update_marks(VAULT_ROOT, epf.name, add=voice_review.clip_id(epf.name, meta, turns, best))
+        elif clean_ph == me:
+            voice_review.update_marks(VAULT_ROOT, epf.name, remove=[
+                voice_review.clip_id(epf.name, meta, turns, t) for t in chosen])
         if meta.get("tier") == "tier_3_personal_chat":
             run_batch.refresh_daily_ramblings_md()
         run_batch.refresh_index_md()
@@ -1031,21 +1106,30 @@ def api_speakers_rename_episode_only(episode_filename: str, placeholder: str, re
     }
 
 
-def _extract_speaker_waveform_from_episode(epf: Path, placeholder: str, preview=None):
+def _archived_audio(raw_rel):
+    base = VAULT_ROOT / "archive_audio"
+    path = VAULT_ROOT / raw_rel
+    if (not path.is_relative_to(base) or path.resolve() != path or base.is_symlink()
+            or path.suffix.lower() not in run_batch.AUDIO_EXTS or not path.is_file()):
+        raise ValueError("请检查归档原音的位置和格式")
+    return path
+
+
+def _extract_speaker_waveform_from_episode(epf: Path, placeholder: str, preview=None, turn_index=None):
     import numpy as np
 
     meta, body = run_batch._parse_frontmatter(epf)
     raw_rel = str(meta.get("raw_audio_path") or "")
     if not raw_rel:
         raise ValueError("该切片未关联归档原音文件")
-    raw_p = (VAULT_ROOT / raw_rel).resolve()
-    if not raw_p.exists():
-        raise FileNotFoundError(f"原音文件不存在: {raw_rel}")
+    raw_p = _archived_audio(raw_rel)
 
     turns = _parse_dialogue_turns(body)
     ep_end_sec = float(meta.get("raw_offset_end_sec") or 0.0)
     slices: List[Tuple[float, float]] = []
     for i, t in enumerate(turns):
+        if turn_index is not None and i != turn_index:
+            continue
         if t["speaker"] != placeholder or (preview is not None and t["offset_sec"] != preview):
             continue
         s0 = float(t["offset_sec"])
@@ -1095,11 +1179,8 @@ def _extract_speaker_waveform_from_episode(epf: Path, placeholder: str, preview=
     return merged
 
 
-def _validate_clean_speech_and_extract_embedding(samples, min_speech_sec: float = 4.0) -> Tuple[List[float], float]:
-    import sherpa_onnx
-
-    settings = _load_settings()
-    engine = run_batch.LocalVoiceEngine(settings)
+def _validate_clean_speech_and_extract_embedding(samples, min_speech_sec: float = 4.0, engine=None) -> Tuple[List[float], float]:
+    engine = engine or run_batch.LocalVoiceEngine(_load_settings())
     vad_segs = engine.run_vad(samples)
     speech_chunks = []
     speech_sec = 0.0
@@ -1160,7 +1241,8 @@ def _save_voiceprint_with_backup(
         entry = speakers[name]
         protos: List[List[float]] = list(entry.get("prototypes") or ([entry["centroid"]] if entry.get("centroid") else []))
         protos.append(speaker_cli._l2_norm(emb))
-        protos = protos[-max_protos:]
+        if name != "我" and "（我）" not in name:
+            protos = protos[-max_protos:]
         mean_vec = speaker_cli._l2_norm(np.mean(np.asarray(protos, dtype=np.float32), axis=0).tolist())
         entry["centroid"] = mean_vec
         entry["prototypes"] = protos
@@ -1319,12 +1401,10 @@ def api_speakers_enroll_self(
     with run_batch._batch_lock(wait_seconds=10.0):
         vp_db = run_batch._load_voiceprints_db()
         self_name = run_batch._resolve_self_display_name(vp_db.get("speakers") or {})
-        # Keep up to 8 prototypes for self so Mac mic, iPhone mic, and NotePin S collar mic coexist cleanly
         saved = _save_voiceprint_with_backup(
             name=self_name,
             emb=emb,
             speech_sec=speech_sec,
-            max_protos=8,
         )
         run_batch.refresh_index_md()
 
@@ -1493,7 +1573,7 @@ def _get_launchd_status() -> Dict[str, Any]:
         "label": label,
         "plist_exists": plist_p.exists(),
         "enabled": plist_p.exists() and loaded,
-        "times": (_load_settings().get("batch_schedule_times") or ["13:00", "20:30"]),
+        "times": (_load_settings().get("batch_schedule_times") or scheduler.DEFAULT),
         "last_run_at": last_log_mtime,
     }
 
@@ -1704,7 +1784,9 @@ def _busy():
         return any(j.get("status") == "running" for j in _jobs.values())
 
 
+_apple_check = apple_check.AppleCheck(VAULT_ROOT, _load_settings, FFMPEG)
 _auto = autosync.AutoSync(VAULT_ROOT, _busy)
+_review = voice_review.ReviewQueue(VAULT_ROOT, _compare_voices, lambda: _auto.in_batch or _busy())
 _organizer = organize.Organizer(VAULT_ROOT, _parse_dialogue_turns, _backup_config_file)
 _cached_device = {}
 
@@ -1820,15 +1902,45 @@ def api_dashboard_bootstrap() -> Dict[str, Any]:
         "device": _ui_device(True),
         "auto": _auto.status(), "organizer": _organizer.status(),
         "speakers": api_speakers_list(),
+        "apple_check": _apple_check.status(),
         "hotwords": api_hotwords_get(),
         "system": api_system_get(),
     }
 
 
 def dispatch_rpc(method: str, params: Optional[Dict[str, Any]] = None) -> Any:
-    p = params or {}
+    result = _dispatch(method, params or {})
+    if method in {"speakers.renameEpisodeOnly", "speakers.enrollSelf", "speakers.enrollFromEpisode",
+                  "speakers.ignoreAnonymous", "speakers.manage", "speakers.reviewAction", "recordings.delete"}:
+        _review.schedule()
+    return result
+
+
+def _dispatch(method, p):
+    if method == "speakers.review":
+        _review.schedule(0)
+        return _review.status()
+    if method == "speakers.reviewAction":
+        return _review_action(p)
     if method == "dashboard.bootstrap":
         return api_dashboard_bootstrap()
+    if method in ("recordings.deletePreview", "recordings.delete"):
+        if method == "recordings.deletePreview":
+            return recording_delete.handle(VAULT_ROOT, p, commit=False)
+        import fcntl
+        if not _auto.radio.acquire(blocking=False):
+            raise RuntimeError("正在与胶囊通信，请稍后重试")
+        try:
+            if _busy() or get_sync_progress().get("active") or _auto.in_batch:
+                raise RuntimeError("正在处理录音，请稍后重试")
+            with (VAULT_ROOT / "config/organizer_jobs.lock").open("a") as guard:
+                try:
+                    fcntl.flock(guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("正在整理会话，请在完成后重试") from None
+                return recording_delete.handle(VAULT_ROOT, p, commit=True)
+        finally:
+            _auto.radio.release()
     if method == "recordings.list":
         return api_recordings_list()
     if method == "episodes.get":
@@ -1916,21 +2028,37 @@ def dispatch_rpc(method: str, params: Optional[Dict[str, Any]] = None) -> Any:
         return api_settings_patch(dict(p))
     if method == "schedule.setEnabled":
         return api_schedule_set_enabled(bool(p.get("enabled")))
+    if method == "device.phone":
+        return _auto.for_phone(p.get("pause"))
+    if _auto.phone_until and method in {"device.connect", "device.scan", "device.files", "device.setFindMy", "device.syncStart"}:
+        raise RuntimeError("已暂停连接，点击恢复 Mac 接收后再操作")
+    if method in {"device.connect", "device.disconnect", "device.files", "device.setFindMy",
+                  "device.syncStart", "device.scan"} and (_auto.scheduled or _auto.phase == "receiving"):
+        raise RuntimeError("正在同步录音，请在完成后操作设备")
     if method == "device.status":
         return get_driver_status(live_probe=bool(p.get("live_probe", False)))
     if method == "device.scan":
         return scan_notepin_devices(duration=float(p.get("duration") or 4.5))
     if method == "device.connect":
-        return connect_notepin(
-            address=p.get("address") or None,
-            serial_override=p.get("serial") or None,
-        )
+        connection = connect_notepin(address=p.get("address") or None, serial_override=p.get("serial") or None)
+        if connection.get("code") == "other_app_key":
+            _auto.pairing_conflict = True
+        if connection.get("connected"):
+            _auto.pairing_conflict = False
+            autosync.power.save_reading(VAULT_ROOT, connection, _auto.options["history"])
+            _auto.wake.set()
+        return connection
     if method == "organizer.set":
         return _organizer.configure(p)
     if method == "schedule.save":
         return save_schedule(p.get("enabled"), p.get("times"))
+    if method == "apple.verify":
+        return _apple_check.start()
     if method == "auto.get":
-        return {"auto": _auto.status(), "organizer": _organizer.status(), "device": _ui_device()}
+        return {"auto": _auto.status(), "organizer": _organizer.status(), "device": _ui_device(),
+                "apple_check": _apple_check.status(), "review": _review.status()}
+    if method == "auto.preferences":
+        return _auto.set_options(p)
     if method == "auto.set":
         if not isinstance(p.get("enabled"), bool):
             raise ValueError("请指定同步方式")
@@ -1945,7 +2073,11 @@ def dispatch_rpc(method: str, params: Optional[Dict[str, Any]] = None) -> Any:
     if method == "device.files":
         return list_notepin_files()
     if method == "device.setFindMy":
-        return set_notepin_find_my(bool(p.get("enabled")))
+        if type(p.get("enabled")) is not bool:
+            raise ValueError("请选择 Apple 查找状态")
+        result = set_notepin_find_my(p["enabled"])
+        autosync.power.save_reading(VAULT_ROOT, autosync.driver.connection_status(), _auto.options["history"])
+        return result
     if method == "device.migrateOpenPin":
         return migrate_from_openpin()
     if method == "device.importPairingFile":
@@ -1996,6 +2128,8 @@ def serve_stdio() -> int:
     import logging
 
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    threading.Thread(target=_review.loop, daemon=True, name="Voice review").start()
+    _apple_check.resume()
     _auto.start()
     threading.Thread(target=_organizer.loop, daemon=True, name="Antigravity").start()
     for line in sys.stdin:

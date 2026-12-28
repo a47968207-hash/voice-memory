@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""
-苹果原生语音备忘录 → voice-memory 全自动增量零冗余接入器 (sync_voice_memos.py)
+"""只读查询 Mac 上的语音备忘录，将已下载且保存稳定的录音导入 inbox/。
 
-核心特性：
-1. 只读读取 macOS 本机语音备忘录同步库 (`CloudRecordings.db` + `.m4a`)，自动捕获 iPhone / Apple Watch / iPad / Mac 新录音；
-2. 自动识别并跳过手机上已滑入“最近删除”回收站的录音 (`ZEVICTIONDATE IS NOT NULL`)；
-3. 防 iCloud 半截同步抢跑：校验文件最后修改静置时间与 ffprobe 实际时长完整性，未传完自动留待下一轮；
-4. APFS 写时复制克隆 (`/bin/cp -c`)：在同盘 Mac 上多占物理磁盘空间为 0 MB，且绝不删改苹果语音备忘录原目录任何文件；
-5. 首次启动默认自动接管最近 24 小时内的新录音（确保新用户刚录的测试音频第一次运行就能立刻出稿，同时拦截早年陈旧录音全量灌入），更早历史支持 `--since YYYY-MM-DD` 按需补拉。
+首次自动导入默认检查最近 24 小时，可用 --sync --since YYYY-MM-DD 指定起始日期。
+跳过已删除或尚未下载完成的录音，保留 Apple 语音备忘录中的原件。
 """
 from __future__ import annotations
 
@@ -23,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+from audio_history import was_deleted
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 APPLE_EPOCH_OFFSET = 978307200.0  # 2001-01-01 00:00:00 UTC
@@ -336,6 +333,9 @@ def sync_new_voice_memos(
     for it in reversed(candidates):
         uid = it["uid"]
         src_p: Path = it["path"]
+        if was_deleted(src_p, state):
+            newly_synced[uid] = {"skipped": "user_deleted", "original_filename": src_p.name}
+            continue
         start_dt = dt.datetime.fromtimestamp(it["start_ts"], tz=SH_TZ)
         title_part = f"_{it['custom_title']}" if it.get("custom_title") else ""
         dst_name = f"{start_dt.strftime('%Y-%m-%d_%H-%M-%S')}_vm_{uid[:8]}{title_part}{src_p.suffix.lower()}"
@@ -393,9 +393,9 @@ def sync_new_voice_memos(
 def main() -> int:
     ap = argparse.ArgumentParser(description="从 macOS 苹果语音备忘录增量零冗余同步新录音到 inbox/")
     ap.add_argument("--list", action="store_true", help="列出本机语音备忘录可见的有效录音（已排除回收站）")
-    ap.add_argument("--sync", action="store_true", help="增量同步水线之后的新录音进 inbox/（使用 APFS 零额外占盘克隆）")
-    ap.add_argument("--since", default=None, help="配合 --sync 指定起始日期（如 2026-12-24）回溯拉取")
-    ap.add_argument("--latest", action="store_true", help="仅同步水线之后最新一条录音")
+    ap.add_argument("--sync", action="store_true", help="将本机尚未导入的录音复制到 inbox/")
+    ap.add_argument("--since", default=None, help="配合 --sync 导入指定日期以来的本机录音，格式为 YYYY-MM-DD")
+    ap.add_argument("--latest", action="store_true", help="仅导入符合条件的最新一条录音")
     ap.add_argument("--pull-latest-any", action="store_true", help="忽略初始时间水线，拉取最新一条尚未同步过的有效录音")
     ap.add_argument("--limit", type=int, default=30, help="--list 显示条数上限")
     args = ap.parse_args()

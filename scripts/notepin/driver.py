@@ -47,6 +47,7 @@ from .ble_proto import (
     handshake_rejected_error,
 )
 from .credentials import (
+    _atomic_write_json_0600,
     get_keys_dir,
     get_notepin_dir,
     get_quarantine_dir,
@@ -467,6 +468,15 @@ def _on_file_data(dd: bytes, file_data: bytearray, file_done: asyncio.Event, fil
         file_done.set()
 
 
+# 未经请求的通知只用于唤醒接收器。录音状态和文件是否完整仍由设备回读确认。
+_record_listener = None
+
+
+def set_record_listener(callback):
+    global _record_listener
+    _record_listener = callback
+
+
 def _make_notify_handler(cipher, nonce: bytes, aad: bytes, cmd_evt: asyncio.Event, cmd_resp: list, file_data: bytearray, file_done: asyncio.Event, file_meta: Dict[str, Any]):
     def handler(_sender, data):
         try:
@@ -493,7 +503,11 @@ def _make_notify_handler(cipher, nonce: bytes, aad: bytes, cmd_evt: asyncio.Even
             if cid == 26:
                 _device_state.setdefault("file_list_packets", []).append(bytes(dd))
             expected = _device_state.get("expected_cmd_id")
-            if expected is None or cid == expected:
+            # NotePin S 固件 1.2.7 的实体按键事件分别为 20（开始）和 23（停止）。
+            listener = _record_listener
+            if listener and _device_state.get("connected") and cid in (20, 23) and cid != expected:
+                listener(cid)
+            if cid == expected:
                 cmd_resp[0] = dd
                 cmd_evt.set()
 
@@ -525,6 +539,8 @@ async def _send_cmd_async(pt: bytes, timeout: float = 5.0) -> Optional[bytes]:
         await asyncio.wait_for(cmd_evt.wait(), timeout=timeout)
     except TimeoutError:
         pass
+    finally:
+        _device_state["expected_cmd_id"] = None
     return cmd_resp[0]
 
 
@@ -847,7 +863,7 @@ async def _connect_async(address: Optional[str] = None, serial_override: Optiona
                     "ok": False,
                     "connected": False,
                     "code": "other_app_key",
-                    "error": "这枚 NotePin S 内缓存的是手机端或其他客户端的公钥。请在原客户端解绑并关闭手机蓝牙后重试。",
+                    "error": "胶囊仍保留其他客户端的配对信息。请在「更多 → NotePin S」查看配对说明。重新绑定前需先备份所有录音。",
                 }
             return {
                 "ok": False,
@@ -993,6 +1009,15 @@ def finalize_verified_recording(
         }
 
     final_ogg = rec_dir / f"{sid}.ogg"
+    if final_ogg.exists():
+        # 校验标记缺失或损坏时保留旧录音，重新获取的版本通过解码检查后才写入。
+        suffix = time.time_ns()
+        for old in (final_ogg, rec_dir / f"{sid}.metadata.json", rec_dir / f"{sid}.complete.json"):
+            if old.exists():
+                if old.is_symlink():
+                    raise OSError("请检查本地录音路径")
+                shutil.copy2(old, quar_dir / f"{suffix}_{old.name}")
+        (rec_dir / f"{sid}.complete.json").unlink(missing_ok=True)
     os.replace(tmp_ogg, final_ogg)
 
     now_iso = dt.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1012,12 +1037,8 @@ def finalize_verified_recording(
         "bytes": final_ogg.stat().st_size,
         "completed_at": now_iso,
     }
-    (rec_dir / f"{sid}.metadata.json").write_text(
-        json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    (rec_dir / f"{sid}.complete.json").write_text(
-        json.dumps(complete_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    _atomic_write_json_0600(rec_dir / f"{sid}.metadata.json", meta_payload)
+    _atomic_write_json_0600(rec_dir / f"{sid}.complete.json", complete_payload)
 
     if len(raw_encrypted) <= 500_000 and not keep_encrypted:
         enc_path.unlink(missing_ok=True)
@@ -1037,8 +1058,18 @@ def _existing_local_ogg_paths(sid: int) -> Optional[Path]:
     ]
     for d in cand_dirs:
         p = d / f"{sid}.ogg"
-        if p.exists() and p.stat().st_size > 256:
-            return p
+        if not p.is_file() or p.is_symlink() or p.stat().st_size <= 256:
+            continue
+        if d == cand_dirs[0]:
+            try:
+                receipt = json.loads((d / f"{sid}.complete.json").read_text())
+                if (not isinstance(receipt, dict) or receipt.get("verified") is not True
+                        or str(receipt.get("session_id", sid)) != str(sid)
+                        or receipt.get("bytes", p.stat().st_size) != p.stat().st_size):
+                    continue
+            except (OSError, ValueError):
+                continue
+        return p
     return None
 
 
@@ -1291,6 +1322,16 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False, stable_fi
         "files": results,
         "deleted_from_device": deleted_from_device,
     }
+
+
+def refresh_battery():
+    async def read():
+        r = await _send_cmd_async(bytes([1, 9, 0]), timeout=3)
+        if r and len(r) >= 5 and r[4] <= 100:
+            _device_state.update(battery=int(r[4]), charging=bool(r[3]))
+        return connection_status()
+
+    return _run_async(read(), timeout=6, lock_timeout=0.5)
 
 
 def connection_status():

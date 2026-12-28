@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,21 @@ class OptionalConsoleTests(unittest.TestCase):
                                              "OPENPIN_DATA_DIR": "", "PLAUD_DATA_DIR": ""})):
             mock.start()
             self.addCleanup(mock.stop)
+
+    def test_command_line_imports_without_optional_components(self):
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        for entry, blocked in (
+            ("import run_batch, speaker_cli, clip_audio", ["bleak", "cryptography", "notepin"]),
+            ("import watch_notepin, dashboard.autosync, notepin.driver", []),
+        ):
+            with self.subTest(entry=entry):
+                modules = blocked + ["CoreWLAN", "websockets", "dashboard.api", "dashboard.organize"]
+                code = ("import sys\n"
+                        f"sys.path.insert(0, {str(scripts)!r})\n"
+                        f"sys.modules.update(dict.fromkeys({modules!r}))\n" + entry)
+                proc = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.root,
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_no_console_runs_batch_without_leaving_a_request(self):
         with patch.object(scheduler.subprocess, "run", return_value=MagicMock(returncode=0)) as call:

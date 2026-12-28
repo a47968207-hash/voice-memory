@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""
-Plaud NotePin S (经由本机开源 OpenPin 蓝牙/Wi-Fi 直连解密) → voice-memory 零占盘增量接入器 (sync_openpin.py)
+"""导入本项目接收的 NotePin S 录音和 Open Pin 已保存在 Mac 上的音频。
 
-核心定位与分工：
-- 为什么要有它：走路/户外把手机揣兜里时，衣领上的 NotePin S（距嘴 15cm）能清晰录下路上碎碎念；
-  而通过手机 App 中转云端太慢且受登录态过期困扰。本机安装开源 `Open Pin.app` 后，一次配对即可把硬件密钥永久存入
-  macOS Keychain，之后通过蓝牙/设备热点把录音直接解密落盘至 `~/Library/Application Support/Plaud V2/recordings/*.ogg`。
-- 本脚本做什么：
-  1. 只读扫描 OpenPin 数据目录（默认 `~/Library/Application Support/Plaud V2/recordings` 及 `.plaud_v2_config.json`
-     中登记的 `save_directory` / `historical_directories` / `cloud_recordings_decoded`）；
-  2. 自动过滤未传完分片 (`_partial.bin`)、裁剪备份 (`_uncropped` / `_crop_tmp`)、OpenPin 内已删除条目 (`deleted_ids` / `*.deleted`)
-     以及仍在写入中的新文件（并检测 `wifi_sync.lock` 活跃状态防抢跑）；
-  3. 从 NotePin S 硬件会话号（10 位 Unix 秒级开录时间戳，如 `1766541600.ogg`）一秒不差还原真实墙上开录时刻，
-     同时提取 OpenPin 自定义标题 (`recording_names`)、标签 (`recording_tags`) 与书签打标；
-  4. 使用 macOS APFS `/bin/cp -c` 写时复制克隆至 `inbox/`（同盘额外占空间 `0 MB`），绝不删改 OpenPin 原目录任何文件。
+本项目接收的录音需要通过传输校验。导入时忽略临时文件、剪辑备份和删除标记，
+并从本机保存的录音信息中读取时间、标题和书签。直接接收设备录音可运行 watch_notepin.py。
 """
 from __future__ import annotations
 
@@ -28,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+from audio_history import was_deleted
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().parent.parent))
@@ -237,7 +228,9 @@ def _read_builtin_driver_sidecars(rdir: Path, sid: str) -> Dict[str, Any]:
     if comp_p.exists():
         try:
             cobj = json.loads(comp_p.read_text(encoding="utf-8"))
-            if isinstance(cobj, dict) and cobj.get("verified") is True:
+            if (isinstance(cobj, dict) and cobj.get("verified") is True
+                    and str(cobj.get("session_id", sid)) == sid
+                    and ("bytes" not in cobj or cobj["bytes"] == (rdir / f"{sid}.ogg").stat().st_size)):
                 info["driver_verified"] = True
                 if isinstance(cobj.get("duration_sec"), (int, float)):
                     info["verified_duration_sec"] = float(cobj["duration_sec"])
@@ -340,6 +333,8 @@ def discover_openpin_recordings(
             start_ts, time_src = _extract_openpin_start(f_p)
             start_dt = dt.datetime.fromtimestamp(start_ts, tz=SH_TZ)
             drv_info = _read_builtin_driver_sidecars(rdir, sid)
+            if kind == "builtin_notepin" and not drv_info["driver_verified"]:
+                continue
             sidecar_title, pins_sec = _extract_transcript_sidecar_info(owner_base, sid)
             title = (
                 drv_info.get("custom_title")
@@ -485,6 +480,9 @@ def sync_new_openpin_recordings(
     for it in reversed(candidates):
         sid = it["sid"]
         src_p: Path = it["path"]
+        if was_deleted(src_p, state):
+            newly_synced[sid] = {"skipped": "user_deleted", "original_filename": src_p.name}
+            continue
         start_dt = dt.datetime.fromtimestamp(it["start_ts"], tz=SH_TZ)
         safe_sid = re.sub(r"[^A-Za-z0-9_-]+", "", sid)[-10:] or "pin"
         title_part = f"_{it['custom_title']}" if it.get("custom_title") else ""
@@ -549,9 +547,9 @@ def sync_new_openpin_recordings(
 def main() -> int:
     ap = argparse.ArgumentParser(description="从本机 OpenPin (Plaud NotePin S 蓝牙/热点直连目录) 增量零占盘同步新录音到 inbox/")
     ap.add_argument("--list", action="store_true", help="列出本机 OpenPin 已解密落盘的有效录音（已排除删除项与分片）")
-    ap.add_argument("--sync", action="store_true", help="增量同步水线之后的新录音进 inbox/（使用 APFS 零额外占盘克隆）")
-    ap.add_argument("--since", default=None, help="配合 --sync 指定起始日期（如 2026-12-24）回溯拉取硬件内旧录音")
-    ap.add_argument("--latest", action="store_true", help="仅同步水线之后最新一条录音")
+    ap.add_argument("--sync", action="store_true", help="将本机尚未导入的录音复制到 inbox/")
+    ap.add_argument("--since", default=None, help="配合 --sync 导入指定日期以来的本机录音，格式为 YYYY-MM-DD")
+    ap.add_argument("--latest", action="store_true", help="仅导入符合条件的最新一条录音")
     ap.add_argument("--pull-latest-any", action="store_true", help="忽略初始水线，拉取最新一条尚未同步过的有效录音")
     ap.add_argument("--limit", type=int, default=30, help="--list 显示条数上限")
     args = ap.parse_args()

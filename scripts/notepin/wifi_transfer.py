@@ -1,14 +1,4 @@
-"""Safe manual-only Wi-Fi Fast Transfer helper for large multi-hour NotePin S recordings.
-
-Safety improvements over upstream OpenPin `wifi_sync_worker.py`:
-1. Manual-Only: Never triggered by `launchd` or background polls; BLE is the default transfer channel.
-2. Zero Destructive Network Wipes: NEVER calls `networksetup -removeallpreferredwirelessnetworks`
-   and NEVER force-cycles the Mac's Wi-Fi adapter without restoring the verified original SSID.
-3. Scoped Temporary WebSocket Listener: Listens only during an active manual transfer session and
-   admits strictly the single NotePin S peer on the device hotspot `/24` subnet.
-4. Full-Stream FFmpeg Verification: Uses `finalize_verified_recording` so every file passes `ffmpeg`
-   full-stream decode before `<sid>.ogg` + `<sid>.complete.json` are committed.
-"""
+"""NotePin S 手动快传。短暂连接胶囊热点，结束时核对网络恢复情况。"""
 from __future__ import annotations
 
 import asyncio
@@ -16,6 +6,7 @@ import base64
 import datetime as dt
 import fcntl
 import json
+import ipaddress
 import os
 from pathlib import Path
 import struct
@@ -67,7 +58,7 @@ def _detect_wifi_interface() -> str:
     except Exception:
         pass
     try:
-        r = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["/usr/sbin/networksetup", "-listallhardwareports"], capture_output=True, text=True, timeout=5)
         port = None
         for line in (r.stdout or "").splitlines():
             s = line.strip()
@@ -84,7 +75,7 @@ def _detect_wifi_interface() -> str:
 
 def _get_wifi_ip(iface: str) -> str:
     try:
-        r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
+        r = subprocess.run(["/usr/sbin/ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
         return (r.stdout or "").strip()
     except Exception:
         return ""
@@ -95,14 +86,14 @@ def _get_current_ssid(iface: str) -> str:
         from CoreWLAN import CWWiFiClient
 
         cw = CWWiFiClient.sharedWiFiClient().interface()
-        if cw and cw.ssid():
+        if cw and cw.ssid() and cw.ssid() != "<redacted>":
             return str(cw.ssid())
     except Exception:
         pass
     try:
-        r = subprocess.run(["networksetup", "-getairportnetwork", iface], capture_output=True, text=True, timeout=4)
+        r = subprocess.run(["/usr/sbin/networksetup", "-getairportnetwork", iface], capture_output=True, text=True, timeout=4)
         out = (r.stdout or "").strip()
-        if ":" in out and "not associated" not in out.lower():
+        if out.startswith("Current Wi-Fi Network:") and "<redacted>" not in out:
             return out.split(":", 1)[1].strip()
     except Exception:
         pass
@@ -135,51 +126,120 @@ def _parse_wifi_packet(data: bytes):
 
 
 async def _join_hotspot(iface: str, ssid: str, password: str, orig_ip: str, timeout: float = 40.0) -> str:
-    await asyncio.to_thread(
-        subprocess.run,
-        ["networksetup", "-setairportnetwork", iface, ssid, password],
-        capture_output=True,
-        text=True,
-        timeout=25,
-    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        ip = await asyncio.to_thread(_get_wifi_ip, iface)
-        if ip and ip != orig_ip and not ip.startswith("169.254."):
-            return ip
-        await asyncio.sleep(1.0)
+        try:
+            await asyncio.to_thread(subprocess.run,
+                                    ["/usr/sbin/networksetup", "-setairportnetwork", iface, ssid, password],
+                                    capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            pass
+        for _ in range(7):
+            ip = await asyncio.to_thread(_get_wifi_ip, iface)
+            if ip.startswith("192.168.") and ip != orig_ip:
+                return ip
+            await asyncio.sleep(1)
     return ""
 
 
-def _restore_original_wifi(iface: str, hotspot_ssid: str, original_ssid: str, restore_record: Path) -> Dict[str, Any]:
-    # Remove only the temporary Plaud hotspot from preferred networks so macOS never auto-joins it later.
+def _preferred(iface, ssid):
     try:
-        subprocess.run(
-            ["networksetup", "-removepreferredwirelessnetwork", iface, hotspot_ssid],
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-    except Exception:
+        r = subprocess.run(["/usr/sbin/networksetup", "-listpreferredwirelessnetworks", iface],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.startswith("Preferred networks on "):
+            return any(name.lstrip("\t") == ssid for name in r.stdout.splitlines()[1:])
+    except (OSError, subprocess.SubprocessError):
         pass
-    restored = False
-    if original_ssid and original_ssid != hotspot_ssid:
+    return None
+
+
+def _restore_original_wifi(iface, hotspot_ssid, original_ssid, restore_record):
+    record = json.loads(restore_record.read_text())
+    original_ip = record.get("original_ip")
+    hotspot_ip = record.get("hotspot_ip")
+    def restored():
+        ip = _get_wifi_ip(iface)
+        if not ip or ip == hotspot_ip or ip.startswith("169.254."):
+            return False
+        ssid = _get_current_ssid(iface) if original_ssid else ""
+        if ssid:
+            return ssid == original_ssid
+        # macOS 未提供无线网络名称时，仅在原地址恢复后确认。
+        return bool(original_ip and ip == original_ip)
+
+    def command(option, name):
         try:
-            r = subprocess.run(
-                ["networksetup", "-setairportnetwork", iface, original_ssid],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            restored = r.returncode == 0
-        except Exception:
-            restored = False
-    if restored or not original_ssid:
+            subprocess.run(["/usr/sbin/networksetup", option, iface, name],
+                           capture_output=True, timeout=18)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if record.get("preferred") is False and _preferred(iface, hotspot_ssid) is True:
+        command("-removepreferredwirelessnetwork", hotspot_ssid)
+    if original_ssid and original_ssid != hotspot_ssid and not restored():
+        command("-setairportnetwork", original_ssid)
+    ok = False
+    for _ in range(22):
+        if restored():
+            ok = True
+            break
+        if not original_ip and not original_ssid and _get_wifi_ip(iface) != hotspot_ip:
+            ok = True
+            break
+        time.sleep(1)
+    if ok:
         restore_record.unlink(missing_ok=True)
-    return {"original_ssid": original_ssid, "restored": restored}
+    return {"restored": ok}
 
 
-async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, int], None]] = None) -> Dict[str, Any]:
+def recover_network():
+    """只在上次热点传输中断且仍在该热点时尝试恢复，避免干扰之后的网络选择。"""
+    rec = get_notepin_dir() / "wifi_restore.json"
+    if not rec.exists():
+        return True
+    saved = json.loads(rec.read_text())
+    iface, hotspot = saved["interface"], saved["hotspot_ssid"]
+    current, ip = _get_current_ssid(iface), _get_wifi_ip(iface)
+    if (current and current != hotspot) or (ip and ip != saved.get("hotspot_ip") and
+                                            (ip == saved.get("original_ip") or saved.get("hotspot_ip"))):
+        rec.unlink(missing_ok=True)
+        return True
+    if current == hotspot or (ip and ip == saved.get("hotspot_ip")):
+        return _restore_original_wifi(iface, hotspot, saved.get("original_ssid", ""), rec)["restored"]
+    return False
+
+
+def _checkpoint(path, payload):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(payload, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def _valid_peer(local, remote, current, original):
+    if not current or not current.startswith("192.168.") or current == original or local != current:
+        return False
+    try:
+        ip = ipaddress.IPv4Address(current)
+        return (ip.is_private and not ip.is_loopback and not ip.is_link_local and
+                ipaddress.IPv4Address(remote) in ipaddress.IPv4Network(current + "/24", strict=False))
+    except ValueError:
+        return False
+
+
+def _verified_payload(sid, size, raw, keys, tail):
+    if not sid or size <= 0 or len(raw) != size:
+        return {"session_id": sid, "status": "partial", "expected": size, "received": len(raw)}
+    return finalize_verified_recording(
+        sid=sid, raw_encrypted=raw, app_rsa_keys=keys,
+        transfer_mode="wifi_manual",
+        serial_tail_str=tail, keep_encrypted=False)
+
+
+async def _run_wifi_transfer_async(on_progress=None):
     import websockets.asyncio.server
     from bleak import BleakClient
 
@@ -198,7 +258,13 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
         lock_fh.close()
         return {"ok": False, "busy": True, "error": "已有另一项 Wi-Fi 快传任务正在执行"}
 
+    cl = None
     try:
+        iface = _detect_wifi_interface()
+        if _get_wifi_ip(iface) and not _get_current_ssid(iface):
+            return {"ok": False, "error": "无法确认当前 Wi-Fi 名称，已保留网络连接，请使用蓝牙同步"}
+        if not recover_network():
+            return {"ok": False, "error": "请检查 Mac 无线网络，暂缓热点快传"}
         # Release any existing BLE link first so we establish one fresh BLE+Wi-Fi crypto session
         try:
             disconnect_notepin()
@@ -310,6 +376,9 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
         key_paths = [p for p in dict.fromkeys([key_path, *get_known_private_key_paths(get_keys_dir())]) if Path(p).exists()]
         app_rsa_keys = [load_pem_private_key(Path(p).read_bytes(), password=None) for p in key_paths]
 
+        state = await ble_send(bytes([1, 3, 0]))
+        if not state or len(state) < 15 or any(state[11:15]):
+            return {"ok": False, "recording": True, "error": "等待录音结束并确认胶囊状态"}
         iface = _detect_wifi_interface()
         orig_ip = _get_wifi_ip(iface)
         orig_ssid = _get_current_ssid(iface)
@@ -318,22 +387,20 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
         sn_tail = serial_tail(sn)
         deleted_ids = {str(x) for x in (load_device_state().get("deleted_ids") or [])}
 
+        if orig_ip and not orig_ssid:
+            return {"ok": False, "error": "无线网络状态已变化，请使用蓝牙同步"}
+        if orig_ssid == hotspot_ssid:
+            return {"ok": False, "error": "请先退出胶囊热点"}
         all_done = asyncio.Event()
+        last_data = [time.monotonic()]
         ws_results: List[Dict[str, Any]] = []
         active_ws = [None]
-        hotspot_ip_ref = [""]
 
         async def ws_handler(websocket):
             local_ip = (getattr(websocket, "local_address", None) or ("",))[0]
             remote_ip = (getattr(websocket, "remote_address", None) or ("",))[0]
-            cur_wifi_ip = hotspot_ip_ref[0] or _get_wifi_ip(iface)
-            if (
-                active_ws[0] is not None
-                or not cur_wifi_ip
-                or cur_wifi_ip == orig_ip
-                or local_ip != cur_wifi_ip
-                or remote_ip.rsplit(".", 1)[0] != cur_wifi_ip.rsplit(".", 1)[0]
-            ):
+            cur_wifi_ip = await asyncio.to_thread(_get_wifi_ip, iface)
+            if active_ws[0] is not None or not _valid_peer(local_ip, remote_ip, cur_wifi_ip, orig_ip):
                 await websocket.close(1008, "hotspot peer only")
                 return
             active_ws[0] = websocket
@@ -350,6 +417,7 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
 
             async def next_dl():
                 buf.clear()
+                cur["sid"] = 0
                 while queue:
                     cand = queue.pop(0)
                     sid_c = int(cand["session_id"])
@@ -376,6 +444,7 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
                         dec = cipher.decrypt(nonce, msg, aad)[4:]
                     except Exception:
                         continue
+                    last_data[0] = time.monotonic()
                     cid, info = _parse_wifi_packet(dec)
                     if cid == 2:
                         await websocket.send(
@@ -387,34 +456,36 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
                             ws_enc(_build_wifi_packet(11, {"uid": int(time.time()), "start": 0, "single": 0}))
                         )
                     elif cid == 11:
-                        if info.get("status", -1) == 0 and info.get("count", 0) > 0:
+                        if info.get("status") != 0:
+                            await websocket.close(1008, "file list unavailable")
+                            return
+                        if info.get("count", 0) > 0:
                             jlen = struct.unpack_from("<H", dec, 6)[0]
                             bdata = dec[8 + jlen :]
                             for off_i in range(0, len(bdata) - 9, 10):
                                 sid_e = struct.unpack_from("<I", bdata, off_i)[0]
                                 fsz_e = struct.unpack_from("<I", bdata, off_i + 4)[0]
-                                queue.append({"session_id": sid_e, "size": fsz_e})
+                                if (fsz_e > 0 and sid_e != cur["sid"]
+                                        and not any(q["session_id"] == sid_e for q in queue + ws_results)):
+                                    queue.append({"session_id": sid_e, "size": fsz_e})
                             cur["total"] = sum(
                                 1
                                 for q in queue
                                 if str(q["session_id"]) not in deleted_ids
                                 and _existing_local_ogg_paths(int(q["session_id"])) is None
                             )
-                        await next_dl()
-                    elif cid == 13:
+                        if not cur["sid"]:
+                            await next_dl()
+                    elif cid == 13 and cur["sid"]:
+                        if "session" in info and str(info["session"]) != str(cur["sid"]):
+                            await websocket.close(1008, "unexpected recording")
+                            return
                         jlen = struct.unpack_from("<H", dec, 6)[0]
                         buf.extend(dec[8 + jlen :])
-                        if info.get("last", 0):
-                            raw_b = bytes(buf)
-                            exact = len(raw_b) == cur["size"]
-                            entry = finalize_verified_recording(
-                                sid=cur["sid"],
-                                raw_encrypted=raw_b,
-                                app_rsa_keys=app_rsa_keys,
-                                transfer_mode="wifi_manual",
-                                serial_tail_str=sn_tail,
-                                keep_encrypted=not exact,
-                            )
+                        if info.get("last", 0) or len(buf) > cur["size"]:
+                            entry = await asyncio.to_thread(
+                                _verified_payload, cur["sid"], cur["size"], bytes(buf), app_rsa_keys,
+                                sn_tail)
                             ws_results.append(entry)
                             await next_dl()
                     elif cid == 3:
@@ -433,47 +504,39 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
             await cl.disconnect()
             return {"ok": False, "error": "本地临时快传端口 (8081-8083) 均被占用"}
 
-        restore_Info = {}
+        response = {}
+        checkpoint = {"interface": iface, "original_ssid": orig_ssid, "original_ip": orig_ip,
+                      "hotspot_ssid": hotspot_ssid, "preferred": _preferred(iface, hotspot_ssid),
+                      "started_at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
         try:
-            restore_record.write_text(
-                json.dumps(
-                    {
-                        "interface": iface,
-                        "original_ssid": orig_ssid,
-                        "original_ip": orig_ip,
-                        "hotspot_ssid": hotspot_ssid,
-                        "started_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+            _checkpoint(restore_record, checkpoint)
             _emit("正在开启 NotePin S 临时热点…", 15)
             await ble_send(WIFI_OPEN_REQUEST, timeout=4.0)
             try:
                 await cl.stop_notify(N)
             except Exception:
                 pass
-            _emit(f"正在连接胶囊热点 {hotspot_ssid}…", 25)
+            _emit("正在连接胶囊热点…", 25)
             hip = await _join_hotspot(iface, hotspot_ssid, hotspot_pass, orig_ip, timeout=40.0)
             if not hip:
-                return {"ok": False, "error": f"未能连上胶囊热点 {hotspot_ssid}，已自动恢复原 Wi-Fi"}
-            hotspot_ip_ref[0] = hip
-            _emit("已连上胶囊热点，等待高速传回录音…", 35)
-            try:
-                await asyncio.wait_for(all_done.wait(), timeout=600.0)
-            except TimeoutError:
-                return {
-                    "ok": False,
-                    "error": "Wi-Fi 快传超时，已保存已完成校验的文件并恢复原网络",
-                    "files": ws_results,
-                }
-            new_cnt = sum(1 for x in ws_results if x.get("status") == "new")
-            return {"ok": True, "mode": "wifi_manual", "downloaded_count": new_cnt, "files": ws_results}
+                response.update(ok=False, error="未能连接胶囊热点")
+                return response
+            checkpoint["hotspot_ip"] = hip
+            _checkpoint(restore_record, checkpoint)
+            _emit("已连接胶囊热点，正在接收录音", 35)
+            last_data[0] = time.monotonic()
+            while not all_done.is_set() and time.monotonic() - last_data[0] < 55:
+                await asyncio.sleep(0.5)
+            received = {x["session_id"] for x in ws_results if x.get("status") in ("new", "exists")}
+            ok = all_done.is_set() and len(received) == len(ws_results)
+            response.update(ok=ok, mode="wifi_manual",
+                            downloaded_count=sum(x["status"] == "new" for x in ws_results), files=ws_results)
+            if not ok:
+                response["error"] = "Wi-Fi 快传未完成，已保留校验通过的录音"
+            return response
         finally:
             ws_server.close()
+            await ws_server.wait_closed()
             try:
                 await cl.start_notify(N, enc_h)
                 await ble_send(WIFI_CLOSE_REQUEST, timeout=3.0)
@@ -484,9 +547,20 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
                 await cl.disconnect()
             except Exception:
                 pass
-            restore_Info = await asyncio.to_thread(_restore_original_wifi, iface, hotspot_ssid, orig_ssid, restore_record)
-            _emit(f"Wi-Fi 已恢复（{restore_Info.get('original_ssid') or '原网络'}）", 100)
+            if restore_record.exists():
+                status = await asyncio.to_thread(_restore_original_wifi, iface, hotspot_ssid, orig_ssid, restore_record)
+                response.update(status)
+                if status["restored"]:
+                    _emit("Mac 网络已恢复", 100)
+                else:
+                    response.update(ok=False, error="尚未确认 Mac 网络恢复，请检查 Wi-Fi")
+                    _emit(response["error"], 100)
     finally:
+        if cl and cl.is_connected:
+            try:
+                await cl.disconnect()
+            except Exception:
+                pass
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         except Exception:
@@ -496,4 +570,4 @@ async def _run_manual_wifi_transfer_async(on_progress: Optional[Callable[[str, i
 
 def sync_notepin_wifi_manual(on_progress: Optional[Callable[[str, int], None]] = None) -> Dict[str, Any]:
     with _keep_mac_awake():
-        return asyncio.run(_run_manual_wifi_transfer_async(on_progress=on_progress))
+        return asyncio.run(_run_wifi_transfer_async(on_progress=on_progress))

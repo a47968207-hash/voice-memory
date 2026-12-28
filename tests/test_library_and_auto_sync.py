@@ -80,6 +80,24 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(item["links"]["topics/其他.md"], "手动关联")
         self.assertEqual(library.catalog({}), [])
 
+    def test_document_title_keeps_existing_link_keys(self):
+        directory = self.root / "meetings"
+        directory.mkdir()
+        file = directory / "2026-01-01_旧方案.md"
+        file.write_text('---\naliases:\n  - "资料查重"\n---\n# 资料查重｜按内容确认不同版本\n\n正文')
+        cfg = {"obsidian_sync": {"decision_vault_index": str(self.root / "INDEX.md")}}
+        doc, = library.catalog(cfg)
+        self.assertEqual(doc["title"], "资料查重｜按内容确认不同版本")
+        self.assertEqual(doc["key"], "meetings/" + file.name)
+        item = {"episode_filename": self.ep, "manual_links": [doc["key"]]}
+        library.connect([item], [doc])
+        self.assertEqual(item["links"], {doc["key"]: "手动关联"})
+
+    def test_document_title_fallback_and_markdown(self):
+        self.assertEqual(library._document_title("## 小节\n正文", "2026-01-01_旧标题"), "旧标题")
+        self.assertEqual(library._document_title("<!-- 备注 -->\n# 查找 A\\_B ###", "旧标题"), "查找 A_B")
+        self.assertEqual(library._document_title("```sh\n# 示例\n```", "说明"), "说明")
+
     def test_voiceprint_only_and_custom_groups(self):
         speakers = {"我": {"centroid": [1]}, "甲": {"centroid": [1]}, "乙": {"tag": "未登记"}}
         (self.root / "config/voiceprints.json").write_text(json.dumps({"speakers": speakers}))
@@ -164,6 +182,23 @@ class OrganizerTests(unittest.TestCase):
         library.connect([item],docs)
         self.assertTrue(item["links"])
         self.assertEqual(set(library.load(self.root)),{self.ep.name})
+
+    def test_only_verified_insight_can_name_a_knowledge_page(self):
+        verified = dict(self.ai["insights"][0], subject="文件导入", action="按编号逐项核对遗漏。")
+        rejected = dict(verified, subject="错误主题", quote="逐字稿中完全没有提到的事情")
+        self.ai["insights"] = [rejected, verified]
+        with patch.object(organize, "ask", return_value=self.ai):
+            self.org.sweep()
+        doc, = library.catalog(self.settings)
+        self.assertEqual(doc["title"], "文件导入｜按编号逐项核对遗漏")
+        self.assertNotIn("错误主题", doc["body"])
+        self.assertIn('  - "文件导入｜按编号逐项核对遗漏"', doc["body"])
+        self.assertEqual(library.load(self.root)[self.ep.name]["agent"]["title"], self.ai["title"])
+
+    def test_invalid_titles_do_not_override_the_session_title(self):
+        for subject, action in (("经验分享", "相关讨论"), ("标题", "添加｜两个分隔符"),
+                                ("资料", "插入[链接]"), (None, "不合法的主题")):
+            self.assertEqual(organize._insight_title({"subject": subject, "action": action}), "")
 
     def test_retry_publish_does_not_rebill_or_overwrite(self):
         with patch.object(organize, "ask", return_value=self.ai) as invoke:
@@ -283,6 +318,12 @@ class AutoTests(unittest.TestCase):
             "ok": True, "files": [{"session_id": 8, "size": size, "already_on_mac": existing}]
         }
 
+    def test_restart_refreshes_the_catalog_in_the_open_window(self):
+        self.auto.state_file.write_text('{"change": 7}')
+        with patch.object(autosync.threading, "Thread"):
+            self.auto.start()
+        self.assertGreater(self.auto.status()["change"], 7)
+
     def test_recording_then_stop_waits_for_stable_file(self):
         self.driver.active_recording.return_value = 8
         self.auto.check()
@@ -326,19 +367,17 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(self.auto.transcribe.call_count, 2)
         self.assertFalse(self.auto.request.exists())
 
-    def test_apple_permission_recovery(self):
-        recordings=self.root / "memo"
-        (self.root / "config/settings.json").write_text(json.dumps({"apple_voice_memos":{"recordings_dir":str(recordings)}}))
+    def test_apple_permission_recovery_waits_for_schedule(self):
         self.auto.sources.write_text('{"apple":"permission_denied"}')
-        self.auto.update("idle","已连接")
-        self.assertIn("未授权",self.auto.status()["message"])
-        with patch.object(scheduler, "PLIST", self.auto.sources), patch.dict("os.environ", {"VOICE_MEMOS_DIR":""}):
-            self.auto.resume_apple()
-            self.assertFalse(self.auto.request.exists())
-            recordings.mkdir()
-            self.auto.next_access_check=0
-            self.auto.resume_apple()
-            self.assertTrue(self.auto.request.exists())
+        self.auto.update("idle", "已连接")
+        self.assertIn("未授权", self.auto.status()["message"])
+        self.files(existing=True)
+        self.auto.tick()
+        self.assertFalse(self.auto.request.exists())
+        self.auto.transcribe.assert_not_called()
+        self.auto.request.write_text("{}")
+        self.auto.tick()
+        self.auto.transcribe.assert_called_once_with(all_sources=True)
 
     def test_schedule_rejects_invalid_times(self):
         result = scheduler.manifest(self.root, ["23:42", "00:00", "23:42"])

@@ -11,7 +11,7 @@ import time
 
 LABEL = "com.antigravity.voice-memory.batch"
 PLIST = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-DEFAULT = ["13:00", "20:30"]
+DEFAULT = ["20:30"]
 
 
 def validated(times):

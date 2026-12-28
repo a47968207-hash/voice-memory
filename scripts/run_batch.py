@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""
-双端互补随身拾音（iPhone / Watch 语音备忘录 + NotePin S 本机 OpenPin 直连）→ Mac 本地 0 Token 转写、声纹识别与四档分流总控 (run_batch.py)
+"""批量导入本机录音，归档原音并生成带时间戳的逐字稿。
 
-运行节奏：平时占内存 0 MB；每天 13:00 / 20:30 或手动 `--latest` 唤醒一次：
-1. 加进程排他锁 -> 从 macOS 苹果语音备忘录与本机 OpenPin 直连目录分别执行 APFS 零额外占盘增量克隆 -> 重读最新 state.json；
-2. 若无新音频：依然检查历史 `pending_intranet` 切片并在联网后自动回填，执行 30 天安全清理、刷新索引并增量同步至多端 Obsidian 后退出；
-3. 若有新原音：先记账 `in_progress` 再搬运归档（防中断丢文件或重名覆盖）->
-   Phase 1：全批次完成 VAD（保墙上时间）、防冲淡多窗本人声纹计算、背靠背日程拆场、熟人声纹严格直认与防名单幻觉热词转写；
-   Phase 2：汇总全批次与相邻日期（±1 天）跨午夜本人开口时间窗 -> 双端同场重叠自动去重保备份 -> 真·四档价值分流门禁 + 5 道安全删除锁 -> 写切片/碎碎念收件箱/会议草稿并同步至多端 Obsidian。
+可手动运行、由蓝牙接收程序调用，或在安装定时任务后按计划运行。
+新配置的定时任务预设为每天 20:30。原音默认长期保留，Obsidian 同步可单独开启。
 """
 from __future__ import annotations
 
@@ -1823,6 +1818,9 @@ def run_pipeline(
             if f_hash in seen_hashes:
                 continue
             existing = processed_map.get(f_hash) or {}
+            if existing.get("user_deleted"):
+                # 即使从另一个来源同步到相同内容，也不自动恢复用户删除的录音。
+                continue
             if existing.get("status") == "done" and not force:
                 arch_rel = str(existing.get("archived_path") or "").strip()
                 arch_exists = bool(arch_rel) and (VAULT_ROOT / arch_rel).exists()

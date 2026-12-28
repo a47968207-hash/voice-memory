@@ -115,6 +115,21 @@ def _read_doc(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _document_title(body: str, stem: str) -> str:
+    """用正文一级标题显示资料名称，路径仍用于查找引用和保存关联。"""
+    text = body.lstrip("\ufeff \t\r\n")
+    if text.startswith("---\n"):
+        text = re.sub(r"\A---\n.*?\n(?:---|\.\.\.)[ \t]*\n", "", text, count=1, flags=re.S)
+    text = re.sub(r"\A(?:\s*<!--.*?-->)*\s*", "", text, flags=re.S)
+    heading = re.match(r"#[ \t]+([^\n]+)", text)
+    if heading:
+        title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[1]).strip()
+        title = re.sub(r"\\([\\*_<>\[\]`#|])", r"\1", title)
+        if title:
+            return title
+    return re.sub(r"^\d{4}-\d\d-\d\d_", "", stem)
+
+
 def catalog(settings):
     """只读取已配置目录中的三类正文，忽略归档、嵌套目录和符号链接。"""
     index = (settings.get("obsidian_sync") or {}).get("decision_vault_index")
@@ -132,9 +147,8 @@ def catalog(settings):
             except OSError:
                 continue
             if body:
-                heading = re.match(r"^# ([^\n]+)", body) if "<!-- voice-memory:" in body else None
                 docs.append({"key": f"{folder}/{path.name}", "kind": label,
-                             "title": heading[1] if heading else re.sub(r"^\d{4}-\d\d-\d\d_", "", path.stem), "body": body})
+                             "title": _document_title(body, path.stem), "body": body})
     return docs
 
 
