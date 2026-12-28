@@ -1,36 +1,54 @@
 # Voice Memory
 
-Transcribe NotePin S, iPhone and Apple Watch recordings on an Apple Silicon Mac. Find a conversation by its words, replay a passage by timestamp and optionally publish notes to Obsidian.
+**You remember the decision. What made you change your mind?** Search for a phrase on your Mac, find the conversation in a timestamped Mandarin transcript and replay the moment you want to check.
 
-**[Open Pin](https://github.com/Obednal97/OpenPin) inspired the NotePin integration.** We chose automatic retrieval of recordings from the device. With the receiver running, Voice Memory waits for recording to stop, then transfers the saved audio over Bluetooth, verifies it and transcribes it locally. Automatic sync leaves the original on the recorder. Parts of the Bluetooth and audio code are adapted from Open Pin. See the [attribution](third_party/OpenPin/NOTICE.md) and [upstream MIT license](third_party/OpenPin/LICENSE).
+I often work through ideas on my walk home. Months later, when preparing a talk, I could still find my conclusion in my notes. The example that had convinced me was missing. I wanted to keep the original recording alongside the words, whether I was thinking out loud or discussing a problem with colleagues.
 
-**The macOS console is optional.** The command-line receiver handles automatic NotePin S transfers on its own.
+[Open Pin](https://github.com/Obednal97/OpenPin) inspired the automatic transfer from PLAUD NotePin S. With the receiver running, Voice Memory waits for the recording to finish saving, retrieves it over Bluetooth and transcribes it locally. If you use an iPhone or Apple Watch, you can import Voice Memos already on your Mac.
 
-[中文说明](README.md) · [NotePin setup](#notepin) · [Scheduling](#schedule) · [Speaker CLI](#speaker-cli) · [Optional desktop console](#console) · [Speaker review](#voices) · [Updates](#upgrade)
+[中文说明](README.md) · [NotePin S](#notepin) · [Scheduling](#schedule) · [Optional console](#console) · [Updates](#upgrade)
 
-The demo transcribes 17.7 seconds of synthesized Mandarin, extracts a six-second clip and preserves an edit during a second sync.
+![Transcribing synthetic Mandarin speech, extracting a clip and keeping a note after sync](assets/demo.gif)
 
-![Transcribing Mandarin, extracting a clip and preserving an edit](assets/demo.gif)
+[See the transcript and annotation](docs/TRANSCRIPT-EXAMPLE.md#reading-the-example) · [Two examples from my own recordings, in Chinese](docs/WHY-RECORD-PROCESS-NOT-SUMMARY.md)
 
-## Get started
+## Try a Mandarin recording
 
-Use macOS 14 or later on Apple Silicon with Homebrew. The initial download needs several GB of disk space.
+Use an Apple Silicon Mac with macOS 14 or later, Homebrew, Git and several GB of free space for the models. **The command line works on its own. The macOS console, Obsidian and Antigravity are optional.**
 
 ```bash
 brew install python@3.12 ffmpeg
-git clone https://github.com/a47968207-hash/voice-memory.git
-cd voice-memory
+git clone https://github.com/a47968207-hash/voice-memory.git && cd voice-memory
+bash scripts/setup_models.sh
+.venv/bin/python scripts/demo.py
 ```
 
-Choose one installation command. You can add components later without replacing your configuration.
+The terminal shows a transcript about an umbrella, the duration of a six-second clip and the annotation `明早带伞` (bring an umbrella tomorrow morning) after a second sync. The demo uses the macOS Tingting voice and removes its temporary files on exit. The animation skips some waiting time.
 
-| Use case | Install |
+## Why keep the recording alongside the transcript?
+
+A summary helps me skim. When revisiting a decision, I want the example that changed my mind and the assumptions I made at the time. Text makes the passage easy to find. Audio keeps the pauses and tone.
+
+| What I wanted to explain | What the recording preserved | How I used it |
+| --- | --- | --- |
+| Why an AI editor kept missing the tone I wanted | I had collected edits I liked and rejected, along with my reasons, and given the model those examples | I could explain which editorial judgments I had made explicit |
+| Why keep original material for future use | A question from my walk home. Did the speaker sound hesitant or upset? | When a transcript is ambiguous, I can replay the passage in context |
+
+I put my phone on the table in meetings. On winter walks, my coat muffled the microphone, so I tried a NotePin S on my collar. Both sources are searchable on the same Mac. Overlapping speech can lead to errors in words and speaker labels. Replay important passages to check them.
+
+For reusable notes, turn on [Antigravity in the optional console](#knowledge). Each knowledge note includes a quote, a timestamp and a transcript link so you can check the conditions behind the original decision.
+
+## Everyday tasks
+
+Run these commands from the project directory. You can add components later without replacing your settings.
+
+| Task | What to run |
 | --- | --- |
-| Apple Voice Memos, audio files or recordings already downloaded by Open Pin | `bash scripts/setup_models.sh` |
-| Receive recordings directly from a paired NotePin S | `bash scripts/setup_models.sh --notepin` |
-| Optional macOS console with search, filters and playback | `bash scripts/setup_models.sh --console`, then [build the app](#console) |
-
-Try `.venv/bin/python scripts/demo.py` using the macOS Tingting voice. The demo runs in a temporary directory without using personal recordings.
+| Transcribe Voice Memos, exported audio or files saved by Open Pin | [Configure the sources](#local-audio), then run `.venv/bin/python scripts/run_batch.py` |
+| Receive NotePin S recordings automatically | `bash scripts/setup_models.sh --notepin`, then [migrate the pairing and start the receiver](#notepin) |
+| Check enabled sources every evening | `bash scripts/install_schedule.sh install`. New configurations default to [20:30](#schedule) |
+| Search and replay sessions in the desktop app | `bash scripts/setup_models.sh --console`, then [build the optional console](#console) |
+| Edit speaker profiles | [Use the CLI](#speaker-cli) or [review suggestions in the console](#voices) |
 
 <a id="notepin"></a>
 ## Automatically receive NotePin S recordings
@@ -124,6 +142,7 @@ Choose “This is me” to correct a speaker in one session. After 30 seconds wi
 
 Search by subject, date, speaker or transcript and select a timestamp to listen. To delete a recording, use the trash button in All Sessions. The confirmation shows all sessions sharing that audio file. This permanently deletes the app’s original audio, received copies and pending speaker samples. Linked sessions and their text are deleted by default. Clear the checkbox to keep them. Future imports skip byte-identical copies of deleted recordings. Enrolled voices, separate notes, exports and external source files are preserved.
 
+<a id="knowledge"></a>
 ### Optional summaries and knowledge notes
 
 To enable optional summaries, install and sign in to the [Antigravity CLI](https://antigravity.google/docs/cli/headless/), then enable automatic organization under More. This sends new transcript text to the selected model, Gemini Carbon High by default. Audio and voiceprints stay local. You can manage Apple recordings and knowledge publishing separately. Knowledge notes use a subject and an action as the title and include the original quote, time and transcript link.
@@ -145,10 +164,42 @@ Keep the original checkout in a trusted directory. After updating it, run `bash 
 
 After updating, check Voice Memos under More → Apple Local Recordings → Check Read Access. If you use NotePin S, check its connection under More.
 
-See [the processing guide](docs/ARCHITECTURE.md) for how the receiver, transcription and optional console work together.
+## How recordings become notes
+
+```mermaid
+flowchart TD
+    A["NotePin S stops recording"] --> B["Transfer over Bluetooth and verify audio"]
+    B --> C["Local transcription and speaker diarization"]
+    D["Voice Memos and local audio"] --> C
+    C --> E["Timestamped transcript"]
+    E --> F["Replay archived audio by time"]
+    E -.-> G["Optional Obsidian sync"]
+    E -.-> H["Optional Antigravity processing"]
+    H --> I["Topics, summaries, categories and notes with quotes"]
+```
+
+| Script | Responsibility |
+| --- | --- |
+| `watch_notepin.py` and `sync_voice_memos.py` | Receive NotePin S recordings and import Voice Memos from the Mac, respectively |
+| `run_batch.py` and `transcribe_engine.py` | Process batches, run Qwen3-ASR with MLX and use sherpa-onnx for speech detection, diarization and voice matching |
+| `clip_audio.py` and `obsidian_sync.py` | Extract clips by timestamp and preserve edits when syncing notes |
+| `dashboard/organize.py` | Send transcripts to Antigravity when enabled |
+
+Parts of the Bluetooth and audio code are adapted from Open Pin. See the [attribution](third_party/OpenPin/NOTICE.md) and [upstream MIT license](third_party/OpenPin/LICENSE). Automatic transfers leave the original on the recorder.
 
 ## Privacy and retention
 
 Speech recognition runs locally. iCloud and any vault sync service you choose may transfer files across devices. Obtain consent before recording or enrolling voices. Keep separate backups. The default configuration retains archived audio indefinitely and leaves Apple Voice Memos originals untouched.
 
-[MIT license](LICENSE)
+## Run the tests
+
+The base installation runs the demo. The full test suite also requires `cryptography`. Skip the first command if you installed with `--notepin` or `--console`.
+
+```bash
+.venv/bin/python -m pip install 'cryptography>=46.0.0'
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+## Further reading
+
+[Processing guide](docs/ARCHITECTURE.md) · [Device comparison](docs/wearable-recorder-vs-phone-memory-pm-brief.md) · [Agent instructions](.agents/skills/voice-memory/SKILL.md) · [Tests](https://github.com/a47968207-hash/voice-memory/actions/workflows/tests.yml) · [MIT license](LICENSE)

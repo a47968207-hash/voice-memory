@@ -1,36 +1,54 @@
 # Voice Memory
 
-在 Mac 上将 NotePin S、iPhone 和 Apple Watch 的录音转成带时间戳的中文逐字稿。可以按原话搜索会话，按时间回听录音，也可以把笔记同步到 Obsidian。
+**还记得会上做的决定，却想不起当时为什么这么选？** 在 Mac 上搜索讨论中提到的关键词，就能找到那场会的逐字稿，按时间回听当时的原话。
 
-**NotePin 功能的灵感来自 [Open Pin](https://github.com/Obednal97/OpenPin)。** 本项目采用了自动获取设备录音的功能。开启接收后，Voice Memory 会在录音停止并保存后，通过蓝牙将音频传到 Mac，校验音频，再在本机转写。自动同步保留设备上的原件。部分蓝牙通信与音频处理代码改编自 Open Pin，详见[来源说明](third_party/OpenPin/NOTICE.md)和 [MIT 许可](third_party/OpenPin/LICENSE)。
+我常在下班路上边走边想。几个月后准备分享时，笔记里只剩一句结论，促使我改变主意的例子却没记下来。我想把路上的思考和会上的讨论都保留下来，既能按文字查找，也能听到当时的语气。
 
-**macOS 桌面控制台可选。** 处理手机录音或本地音频只需安装基础版。使用 NotePin S 时，加装蓝牙依赖即可通过命令行自动接收和转写。Obsidian 和 Antigravity 均可按需启用。
+**自动获取录音的灵感来自 [Open Pin](https://github.com/Obednal97/OpenPin)。**开启接收后，PLAUD NotePin S 停止录音并保存文件，Voice Memory 就会通过蓝牙自动接收，在 Mac 本地转写。用 iPhone 或 Apple Watch 录音，也可以直接导入已同步到 Mac 的语音备忘录。
 
-[English](README_EN.md) · [自动接收 NotePin S 录音](#notepin) · [定时处理](#schedule) · [命令行管理声纹](#speaker-cli) · [可选控制台](#console) · [声纹复查](#voices) · [版本更新](#upgrade) · [测试](https://github.com/a47968207-hash/voice-memory/actions/workflows/tests.yml)
+[English](README_EN.md) · [使用 NotePin S](#notepin) · [定时处理](#schedule) · [可选控制台](#console) · [版本更新](#upgrade)
 
-下面是一次实际运行。程序将 17.7 秒的合成普通话转成文字，按时间截取 6 秒原音，再次同步时保留了手写批注。演示缩短了等待时间。
+![合成录音转成中文逐字稿，按时间截取原音，再次同步后保留批注](assets/demo.gif)
 
-![用合成语音转写、回听和验证批注保留](assets/demo.gif)
+[查看演示逐字稿和批注](docs/TRANSCRIPT-EXAMPLE.md) · [阅读两段录音里保留下来的思考过程](docs/WHY-RECORD-PROCESS-NOT-SUMMARY.md)
 
-## 开始使用
+## 先用一段普通话试试
 
-需要 Apple 芯片 Mac、macOS 14 或更新版本、Homebrew 和数 GB 可用空间。安装时会下载依赖和模型。先获取项目，进入项目目录。
+需要 Apple 芯片 Mac、macOS 14 或更新版本、Homebrew 和 Git。首次安装会下载模型，请预留数 GB 空间。**命令行可以独立使用，macOS 控制台、Obsidian 和 Antigravity 都可选。**
 
 ```bash
 brew install python@3.12 ffmpeg
-git clone https://github.com/a47968207-hash/voice-memory.git
-cd voice-memory
+git clone https://github.com/a47968207-hash/voice-memory.git && cd voice-memory
+bash scripts/setup_models.sh
+.venv/bin/python scripts/demo.py
 ```
 
-根据用途选择一条安装命令。已有项目也可以用这些命令补装组件，脚本会保留现有配置。
+终端会显示一段关于雨伞的逐字稿。程序接着截取 6 秒原音，再次同步笔记，检查批注「明早带伞」是否保留。演示用 macOS 的 Tingting 合成语音，在临时目录完成，退出后清除测试文件。上方动图缩短了等待时间。
 
-| 想做什么 | 安装命令 |
+## 为什么要把原音和逐字稿放在一起
+
+摘要适合快速浏览。复盘时，我更常问的是，当时哪个例子让我改了主意？这个条件现在还成立吗？逐字稿方便找到那几句话，原音保留了说话时的停顿和语气。
+
+| 当时遇到的问题 | 录音里多保留了什么 | 后来有什么用 |
+| --- | --- | --- |
+| 想解释为什么 AI 改稿总是拿捏不好语气 | 我曾把每次接受或退回的写法和理由逐条记下来，再让模型参考这些例子改稿 | 再谈怎样把写作经验教给模型时，可以讲清楚自己补充了哪些判断条件 |
+| 想解释为什么值得长期保留原始资料 | 我想到，同一句话可能听起来像是在犹豫，也可能像是在生气 | 读到有歧义的文字时，可以直接回听那几秒，再结合上下文判断 |
+
+开会时我把手机放在桌上。冬天走路时，厚外套容易遮住手机麦克风，我才改用夹在领口的 NotePin S。录音设备按场景选择，两边都能在同一台 Mac 上查找。多人同时说话时，转写和说话人分离都可能出错，重要内容请回听核实。
+
+如果想把经验整理成下次能用的笔记，可以在控制台开启 [Antigravity 自动整理](#knowledge)。生成的经验笔记会附上原话、时间和逐字稿链接，方便核对当时的条件。
+
+## 日常使用速查
+
+在项目目录执行下列命令。基础版已包含在上面的安装步骤中，补装组件会保留已有配置。
+
+| 想做什么 | 操作 |
 | --- | --- |
-| 处理语音备忘录、导出的音频或 Open Pin 已同步到 Mac 的文件 | `bash scripts/setup_models.sh` |
-| 直接从 NotePin S 自动接收录音并转写 | `bash scripts/setup_models.sh --notepin` |
-| 使用可选的桌面控制台筛选、搜索和回听 | `bash scripts/setup_models.sh --console`，随后[编译应用](#console) |
-
-三种方式都能运行 `.venv/bin/python scripts/demo.py`。演示使用 macOS 的 Tingting 语音和临时目录，退出后清除测试文件。
+| 转写语音备忘录、导出的音频或 Open Pin 已同步的文件 | [设置录音来源](#local-audio)后运行 `.venv/bin/python scripts/run_batch.py` |
+| 录完自动接收 NotePin S 的音频 | `bash scripts/setup_models.sh --notepin`，再[迁移配对并启动接收](#notepin) |
+| 每晚核对所有已开启的来源 | `bash scripts/install_schedule.sh install`，新配置预设[每天 20:30](#schedule) |
+| 搜索会话、回听原音、确认说话人 | `bash scripts/setup_models.sh --console`，再[编译可选控制台](#console) |
+| 修改声纹档案 | [使用命令行](#speaker-cli)或[在控制台复查建议](#voices) |
 
 <a id="notepin"></a>
 ## 自动接收 NotePin S 录音
@@ -45,6 +63,7 @@ cd voice-memory
 
 允许终端访问蓝牙，保持 Mac 唤醒、设备在蓝牙范围内。录音停止后，程序等文件大小稳定再传输，校验通过后自动转写。断开连接时会重试。打开 `episodes/` 查看逐字稿。按 `Ctrl+C` 停止接收，下次运行第二条命令即可。命令行接收程序和桌面控制台任选一个运行。切换到命令行前，请完全退出控制台，单独关闭窗口会保留后台进程。
 
+<a id="local-audio"></a>
 ## 处理手机录音和本地文件
 
 1. 在 iPhone 和 Mac 上为同一 Apple 账户开启[语音备忘录同步](https://support.apple.com/zh-cn/guide/voice-memos/vma6cc4d0571/mac)。确认 Mac 上已有音频文件。也可以把音频副本放入 `inbox/`。
@@ -128,6 +147,7 @@ open "/Applications/Voice Memory.app"
 - 删除中断后重新打开控制台。提交前中断会恢复原文件，提交后中断会继续清理已确认的文件。若仍有异常，在顶部点击「重试恢复或清理」。
 - 「更多 → 保存与同步 → 核对历史资料」分别列出逐字稿、纪要和每日笔记。勾选需要补充的文件后再同步。历史会话数量的差异仅供核对，原记录保持不变。
 
+<a id="knowledge"></a>
 ### 自动整理与隐性知识
 
 - **自动整理**。在 Mac 上安装并登录 [Antigravity CLI](https://antigravity.google/docs/cli/headless/)，确认 `agy models` 能列出可用模型，再到“更多”开启自动整理。默认使用 Gemini Carbon 高，如账号没有此模型，可改选其他可用模型。新录音先在本机转写，再把逐字稿文字交给当前账号的模型生成主题、摘要和分类。原音与声纹留在本机，原话可能包含姓名等个人信息。手动编辑优先。是否将经验写入知识库可单独设置。
@@ -182,9 +202,32 @@ open "/Applications/Voice Memory.app"
 
 **只用 iPhone 可以吗？** 新录音可先试 [Obsidian 语音捕捉](https://obsidian.md/help/quick-capture)。如果希望继续用语音备忘录、定时归档或按时间截取原音，再考虑本项目。[调研报告](https://github.com/a47968207-hash/idea-landscape/blob/main/examples/04-iphone-obsidian/full-research.md)比较了这些做法，可接着问「不使用 iCloud 时，如何只导入我选好的文件？」
 
-## 数据和运行环境
+## 从录音到笔记
 
-本地使用 MLX 和 Qwen3-ASR 转写，使用 sherpa-onnx 处理语音活动检测、说话人分离和声纹识别。本人声纹用于区分自己的发言。其他人的姓名需要经同意登记，嘈杂或多人同时说话时请回听核实。录音、声纹、配置和笔记应保存在私人目录。
+```mermaid
+flowchart TD
+    A["NotePin S 停止录音"] --> B["蓝牙接收并校验音频"]
+    B --> C["Mac 本地转写和说话人分离"]
+    D["语音备忘录及本地音频"] --> C
+    C --> E["带时间戳的逐字稿"]
+    E --> F["按时间回听归档原音"]
+    E -.-> G["可选的 Obsidian 同步"]
+    E -.-> H["可选的 Antigravity 整理"]
+    H --> I["主题、摘要、分类和带原话的经验笔记"]
+```
+
+| 程序 | 职责 |
+| --- | --- |
+| `watch_notepin.py`、`sync_voice_memos.py` | 分别接收胶囊录音和导入 Mac 上的语音备忘录 |
+| `run_batch.py`、`transcribe_engine.py` | 批量处理音频，用 MLX 运行 Qwen3-ASR 转写，用 sherpa-onnx 检测语音、区分说话人和匹配已登记声纹 |
+| `clip_audio.py`、`obsidian_sync.py` | 按时间截取原音，同步笔记时保留手动编辑 |
+| `dashboard/organize.py` | 启用后通过 Antigravity 整理转写文本 |
+
+部分蓝牙通信和音频处理代码改编自 Open Pin，详见[来源说明](third_party/OpenPin/NOTICE.md)和 [MIT 许可](third_party/OpenPin/LICENSE)。自动接收会保留胶囊上的原件。
+
+## 数据与隐私
+
+录音、声纹、配置和笔记应保存在私人目录。转写和声纹识别在 Mac 上完成，开启 Antigravity 自动整理后，转写文本会发送给所选模型。
 
 本地推理和跨设备传输分别配置。使用 iCloud、第三方同步服务或外部 AI 工具时，请先核对哪些文件会离开设备。录音和登记声纹前请取得相关人员同意。
 
@@ -194,4 +237,11 @@ open "/Applications/Voice Memory.app"
 - [录音设备使用记录](docs/WHY-PHONE-OVER-HARDWARE.md) · [保留原话的两个案例](docs/WHY-RECORD-PROCESS-NOT-SUMMARY.md)
 - [技术说明](docs/ARCHITECTURE.md) · [Agent 使用说明](.agents/skills/voice-memory/SKILL.md) · [MIT 许可](LICENSE)
 
-在 Python 3.12 环境中安装 `numpy`、`sherpa-onnx` 和 `cryptography` 后，可用 `python -m unittest discover -s tests -v` 检查录音导入和笔记保护。完整转写演示需要上述 Mac 环境。
+## 运行自动测试
+
+基础版可以运行转写演示。要运行[完整测试](https://github.com/a47968207-hash/voice-memory/actions/workflows/tests.yml)，还需要 `cryptography`。如果已经用 `--notepin` 或 `--console` 安装，直接运行第二行即可。
+
+```bash
+.venv/bin/python -m pip install 'cryptography>=46.0.0'
+.venv/bin/python -m unittest discover -s tests -v
+```
