@@ -4,7 +4,7 @@
 
 我常在下班路上边走边想。几个月后准备分享时，笔记里只剩一句结论，促使我改变主意的例子却没记下来。我想把路上的思考和会上的讨论都保留下来，既能按文字查找，也能听到当时的语气。
 
-**自动获取录音的灵感来自 [Open Pin](https://github.com/Obednal97/OpenPin)。**开启接收后，PLAUD NotePin S 停止录音并保存文件，Voice Memory 就会通过蓝牙自动接收，在 Mac 本地转写。用 iPhone 或 Apple Watch 录音，也可以直接导入已同步到 Mac 的语音备忘录。
+**自动获取录音的灵感来自 [Open Pin](https://github.com/Obednal97/OpenPin)。** 开启接收后，每当 PLAUD NotePin S 停止录音并保存文件，Voice Memory 就会通过蓝牙自动接收录音，在 Mac 本地转写。用 iPhone 或 Apple Watch 录音，也可以直接导入已同步到 Mac 的语音备忘录。
 
 [English](README_EN.md) · [使用 NotePin S](#notepin) · [定时处理](#schedule) · [可选控制台](#console) · [版本更新](#upgrade)
 
