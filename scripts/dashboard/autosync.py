@@ -76,7 +76,7 @@ class AutoSync:
                                .get("notepin_driver", {}).get("enabled", True))
         self.next_list = 0
         self.retry = 0
-        self.rechecking = set()
+        self.ble_failures = {}
         self.change = 0
         self.message = "手动同步"
         self.last_run = ""
@@ -169,7 +169,9 @@ class AutoSync:
             elif self.phase == "idle" and sources.get("apple") == "dir_not_found":
                 message = "已连接 · 未找到 Apple 录音目录"
             queue = run_batch._safe_read_state(self.queue)
-            return {"transfer_pending": len(queue.get("waiting", [])),
+            wifi = queue.get("wifi", {})
+            return {"wifi_pending": [{"session_id": sid, "size": size} for sid, size in sorted(wifi.items())],
+                    "transfer_pending": len(queue.get("waiting", [])), "transfer_waiting": queue.get("waiting", []),
                     "transfer_ready": len(queue.get("ready", [])), "options": self.options, "report": self.last_report,
                     "phone_until": self.phone_until, "readings": power.readings(self.root),
                     "pairing_conflict": self.pairing_conflict,
@@ -246,25 +248,52 @@ class AutoSync:
                     return True
         return False
 
-    def track_transfer(self, requested, result):
+    @property
+    def ble_limit(self):
+        return self.options["ble_max_mb"] * 1024 * 1024
+
+    def select_ble(self, current):
+        """只读取文件清单。超出上限的原音等用户确认 Wi-Fi 快传。"""
+        limit = self.ble_limit
+        small = {sid: size for sid, size in current.items() if not limit or size <= limit}
+        deferred = {str(sid): size for sid, size in current.items() if sid not in small}
+        queue = run_batch._safe_read_state(self.queue)
+        if deferred != queue.get("wifi", {}):
+            self.track_transfer({}, {"deferred": deferred})
+        return small
+
+    def track_transfer(self, requested, result, *, process=True):
         queue = run_batch._safe_read_state(self.queue)
         ready, waiting = set(queue.get("ready", [])), set(queue.get("waiting", []))
-        waiting.update(map(str, requested))
+        wifi = {str(k): size for k, size in result.get("deferred", queue.get("wifi", {})).items()}
+        if process:
+            waiting.update(map(str, requested))
+        if result.get("mode") == "wifi_manual" and self.ble_limit:
+            wifi.update({str(k): v for k, v in requested.items() if v > self.ble_limit})
+        waiting.difference_update(wifi)
         for entry in result.get("files", []):
             key = str(entry.get("session_id"))
-            if entry.get("status") in ("new", "exists") and key in waiting:
+            if entry.get("status") in ("new", "exists") and (key in waiting or key in wifi):
                 waiting.discard(key)
-                ready.add(key)
+                wifi.pop(key, None)
+                if process:
+                    ready.add(key)
         if ready:
             self.local_done = False
-        run_batch._atomic_write_json(self.queue, {"ready": sorted(ready), "waiting": sorted(waiting)})
+        queue.update(ready=sorted(ready), waiting=sorted(waiting))
+        if wifi:
+            queue["wifi"] = wifi
+        else:
+            queue.pop("wifi", None)
+        run_batch._atomic_write_json(self.queue, queue)
 
     def reconcile_transfer(self):
         """接收中途退出后，以驱动写入的逐份校验记录为准。"""
         queue = run_batch._safe_read_state(self.queue)
-        if queue.get("waiting"):
+        pending = set(queue.get("waiting", [])) | set(queue.get("wifi", {}))
+        if pending:
             directory = driver.get_recordings_dir()
-            found = [key for key in queue["waiting"] if str(key).isdigit() and
+            found = [key for key in pending if str(key).isdigit() and
                      (directory / f"{key}.ogg").is_file() and
                      sync_openpin._read_builtin_driver_sidecars(directory, key)["driver_verified"]]
             if found:
@@ -370,6 +399,9 @@ class AutoSync:
             message += " · Apple 录音待读取"
         if sources.get("apple_read_check", {}) and sources["apple_read_check"].get("waiting"):
             message += " · Apple 录音待下次补取"
+        deferred = run_batch._safe_read_state(self.queue).get("wifi", {})
+        if deferred:
+            message += f" · {len(deferred)} 份待 Wi-Fi 快传"
         self.close_request(message)
         return True
 
@@ -473,7 +505,7 @@ class AutoSync:
                 self.update("waiting", "等待胶囊重连")
             raise
         finally:
-            if self.scheduled and self.phase in ("waiting", "connecting", "recording", "permission",
+            if self.scheduled and not self.busy() and self.phase in ("waiting", "connecting", "recording", "permission",
                                                   "pair", "warning", "saving"):
                 phase, message = self.phase, self.message
                 if not self.enabled and phase != "recording" and self.options["disconnect"]:
@@ -562,8 +594,12 @@ class AutoSync:
             raise ConnectionError()
         current = {int(f["session_id"]): int(f["size"]) for f in snapshot["files"]
                    if not f.get("already_on_mac") and not f.get("excluded") and f["size"] > 0}
-        self.rechecking.intersection_update(current.items())
-        stable = {sid: size for sid, size in current.items() if self.previous.get(sid) == size}
+        current = self.select_ble(current)
+        self.ble_failures = {k: v for k, v in self.ble_failures.items() if current.get(k[0]) == k[1]}
+        now = time.monotonic()
+        eligible = {sid: size for sid, size in current.items()
+                    if self.ble_failures.get((sid, size), (0, 0))[1] <= now}
+        stable = {sid: size for sid, size in eligible.items() if self.previous.get(sid) == size}
         self.previous = current
         if not current:
             if self.scheduled:
@@ -580,7 +616,10 @@ class AutoSync:
             self.update("idle", "智能监听中" if smart else "即时监听中")
             return cfg["interval"] if smart else 10
         self.idle_since = 0
-        if not stable or (self.scheduled and len(stable) != len(current)):
+        if not eligible:
+            self.update("warning", "校验未通过，原音保留在胶囊，稍后补传")
+            return max(1, min(300, min(v[1] for v in self.ble_failures.values()) - now))
+        if not stable or (self.scheduled and len(stable) != len(eligible)):
             self.update("finishing", "等待录音保存")
             return 4
         if not (self.enabled or self.scheduled) or self.busy() or driver.active_recording():
@@ -594,15 +633,20 @@ class AutoSync:
         except Exception:
             self.reconcile_transfer()
             raise
-        self.track_transfer(stable, result)
+        # 驱动只看到了选中的小文件，保留完整清单中的待快传项。
+        self.track_transfer(stable, {"files": result.get("files", [])})
         self.received |= bool(result.get("downloaded_count"))
         self.previous = {}
         run_batch._atomic_write_json(self.root / "config/last_transfer.json", {
             "at": dt.datetime.now().isoformat(timespec="seconds"),
             "files": [{k: item[k] for k in ("session_id", "status", "received", "expected", "reason",
-                      "flags", "duration", "size_mismatch", "verified_repeat") if k in item} for item in result.get("files", [])],
+                      "flags", "duration", "size_mismatch", "verification", "attempts", "retry_reason", "resumed",
+                      "end_code", "transfer_seconds", "verification_seconds") if k in item} for item in result.get("files", [])],
             "requested": stable, "mode": "ble",
         })
+        if result.get("aborted") and self.busy():
+            self.update("waiting", "已保存蓝牙进度，正在切换网络")
+            return 5
         if result.get("downloaded_count"):
             self.change += 1
             if self.enabled and not self.scheduled and not self.process_local():
@@ -610,14 +654,17 @@ class AutoSync:
         entries = result.get("files", [])
         finished = {entry["session_id"] for entry in entries if entry.get("status") in ("exists", "new")}
         if not result.get("ok") or result.get("aborted") or set(stable) - finished:
-            # 每个文件只立即复核一次。持续异常时留出重试间隔，避免长时间连续传输。
-            needs_repeat = {(f.get("session_id"), f.get("expected")) for f in entries
-                            if f.get("flags", {}).get("end_error") == 160
-                            and f.get("status") == "partial" and f.get("received") == f.get("expected")}
-            check_again = bool(needs_repeat - self.rechecking)
-            self.rechecking.update(needs_repeat)
-            self.update("warning", "正在复核录音" if check_again else "传输稍后重试")
-            return 3 if check_again else 45
+            # 驱动已尝试补传。只延迟有问题的文件，后续新录音仍能接收。
+            for item in entries:
+                sid = item.get("session_id")
+                if (sid not in stable or sid in finished
+                        or item.get("reason") in ("aborted", "disconnected", "stalled")):
+                    continue
+                key = (sid, stable[sid])
+                count = min(5, self.ble_failures.get(key, (0, 0))[0] + 1)
+                self.ble_failures[key] = (count, time.monotonic() + min(3600, 300 * 2 ** (count - 1)))
+            self.update("warning", "传输未完成，稍后重试")
+            return 45
         if self.scheduled and not (set(current) - set(stable)):
             return 5 if self.complete_schedule() else 60
         self.update("idle", "已连接")

@@ -945,6 +945,7 @@ def _write_episode_markdown(
         f'raw_audio_path: "{rel_audio}"',
         f'raw_offset_start_sec: {ep.raw_start_sec:.2f}',
         f'raw_offset_end_sec: {ep.raw_end_sec:.2f}',
+        f'turn_audio_ranges: {json.dumps([[round(b["start_sec"], 3), round(b["end_sec"], 3)] for b in blocks])}',
         f'calendar_status: "{ep.calendar_status}"',
         f'matched_meeting_id: "{(ev or {}).get("schedule_id", "")}"',
         f'matched_meeting_title: "{(ev or {}).get("title", "")}"',

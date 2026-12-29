@@ -4,6 +4,8 @@ Adapted from OpenPin (MIT License, Copyright (c) 2026 Ollie Bednal).
 from __future__ import annotations
 
 import json
+import math
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -138,11 +140,25 @@ def decrypt_ble_file(data: bytes, app_key: Any) -> bytes:
     raise last_err
 
 
+class VerificationUnavailable(RuntimeError):
+    """The local decoder could not run. Repeating the radio transfer cannot fix this."""
+
+
 def verify_decoded_ogg(ogg_path: Path) -> Tuple[bool, float, str]:
-    """Run ffprobe + full-stream ffmpeg null decode to guarantee zero corruption before marking synced."""
+    """Compare the container duration with the actual number of decoded samples."""
     if not ogg_path.exists() or ogg_path.stat().st_size < 128:
         return False, 0.0, "Ogg 文件为空或体积异常"
     try:
+        # Some decoders silently stop at the last complete page of a truncated file.
+        with ogg_path.open("rb") as stream:
+            stream.seek(max(0, ogg_path.stat().st_size - 65307))
+            tail = stream.read()
+        end = tail.rfind(b"OggS\x00\x04")
+        if end < 0 or end + 27 > len(tail):
+            return False, 0.0, "缺少 Ogg 结束页"
+        table_end = end + 27 + tail[end + 26]
+        if table_end + sum(tail[end + 27:table_end]) != len(tail):
+            return False, 0.0, "Ogg 结束页长度不符"
         pr = subprocess.run(
             [FFPROBE, "-v", "quiet", "-print_format", "json", "-show_format", str(ogg_path)],
             capture_output=True,
@@ -153,17 +169,27 @@ def verify_decoded_ogg(ogg_path: Path) -> Tuple[bool, float, str]:
             return False, 0.0, f"ffprobe 解析失败 (code={pr.returncode})"
         dur_raw = ((json.loads(pr.stdout).get("format") or {}).get("duration"))
         dur_sec = float(dur_raw) if dur_raw is not None else 0.0
-        if dur_sec <= 0.0:
+        if not math.isfinite(dur_sec) or dur_sec <= 0.0:
             return False, 0.0, "ffprobe 返回时长为 0"
         dec = subprocess.run(
-            [FFMPEG, "-v", "error", "-i", str(ogg_path), "-f", "null", "-"],
+            [FFMPEG, "-nostdin", "-v", "error", "-xerror", "-progress", "pipe:1", "-nostats",
+             "-i", str(ogg_path), "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000",
+             "-y", os.devnull],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=max(60, min(600, dur_sec / 100)),
         )
         if dec.returncode != 0 or (dec.stderr or "").strip():
             err_tail = (dec.stderr or "").strip().splitlines()[:2]
             return False, dur_sec, f"ffmpeg 全流解码发现损坏: {'; '.join(err_tail)[:180]}"
+        # FFmpeg counts the decoded PCM bytes even when the samples go to the null device.
+        stats = dict(line.split("=", 1) for line in dec.stdout.splitlines() if "=" in line)
+        if stats.get("progress") != "end" or not stats.get("total_size", "").isdigit():
+            raise VerificationUnavailable("未取得完整的音频采样数")
+        if int(stats["total_size"]) != round(dur_sec * 48000) * 2:
+            return False, dur_sec, "实际解码长度与录音时长不符"
         return True, round(dur_sec, 3), ""
-    except Exception as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerificationUnavailable("本机音频校验程序不可用或超时") from exc
+    except (ValueError, TypeError) as exc:
         return False, 0.0, f"音频解码校验异常: {exc}"

@@ -174,6 +174,7 @@
     $("autoLabel").textContent=mode+" · 录完即转写";
     $("autoHint").textContent=a.enabled?(quick?"保持蓝牙连接，频繁检查录音状态。":"监听胶囊按键通知，录完后通过蓝牙接收并处理。"):state.system?.schedule?.enabled?"目前仅在设定时间自动同步。":"已关闭自动接收，可手动同步。";
     $("networkHint").textContent=state.system?.schedule?.enabled?"蓝牙补取遗漏录音，同时检查 Apple 本地录音，自动去重。":"定时任务已关闭。";
+    if(c.ble_max_mb)$("networkHint").textContent+=" 单份超过 "+c.ble_max_mb+" MB 的胶囊录音等待手动 Wi-Fi 快传。";
     if(a.transfer_ready)$("networkHint").textContent+=" 已接收的录音等待转写。";
     if(a.transfer_pending)$("networkHint").textContent+=" 有录音未传完，下次连接时补取。";
     $("phonePause").textContent=a.phone_until?"恢复 Mac 接收 · "+new Date(a.phone_until*1000).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})+" 自动结束":"暂停 Mac 连接 10 分钟";
@@ -194,6 +195,133 @@
     $("batteryTrend").innerHTML=c.history&&history.length>1?
       '<span>近期电量</span>'+history.map(x=>'<i style="height:'+Math.max(2,Math.round(x.battery*0.28))+'px" title="'+esc(new Date(x.at*1000).toLocaleString("zh-CN")+" · "+x.battery+"%")+'"></i>').join(""):"";
   }
+  function transferBytes(bytes) {
+    return bytes > 0 ? fmtBytes(bytes) : "0 KB";
+  }
+
+  function renderTransfer(p = {}) {
+    const a = state.auto || {}, wifi = p.active && p.mode === "wifi_manual";
+    const pending = a.transfer_pending || 0;
+    const deferred = wifi ? [] : a.wifi_pending || [];
+    const waitingWifi = deferred.length > 0;
+    const wifiBytes = deferred.reduce((sum,r)=>sum+r.size,0);
+    const panel = $("transferPanel");
+    const recent = p.finished_at && Date.now()/1000 - p.finished_at < 40;
+    let rows = [...(p.files || [])];
+    if (!p.active && waitingWifi) {
+      const ids = new Set(deferred.map(r=>String(r.session_id)));
+      rows = rows.filter(r=>!ids.has(String(r.session_id)) && (recent || a.transcribing || pending));
+    }
+    if (!p.active && pending) {
+      const waiting = new Set((a.transfer_waiting || []).map(String));
+      rows = rows.filter(x=>waiting.has(String(x.session_id)) || (recent && x.state === "verified"));
+      for (const id of waiting) {
+        if (!rows.some(x=>String(x.session_id) === id)) rows.push({session_id:id, state:"retry"});
+      }
+    }
+    const busy = p.active || a.phase === "receiving";
+    const visible = busy || waitingWifi || pending || a.transfer_ready || (rows.length && (recent || a.transcribing));
+    panel.classList.toggle("hidden", !visible);
+    const canSwitch = !a.phone_until && !a.transcribing && !wifi && !state.wifiStarting &&
+      (!a.scheduled || p.active) && (!state.activeJobId || p.active);
+    $("btnSysWifiSync").disabled = !canSwitch;
+    $("switchWifi").disabled = !canSwitch;
+    $("switchWifi").textContent = waitingWifi && !busy ? "Wi-Fi 批量快传" : "Wi-Fi 快传";
+    show("switchWifi", !wifi && !a.transcribing && (busy || pending || waitingWifi));
+    $("btnSidebarSync").disabled = !!(busy || a.phone_until || a.transcribing || a.scheduled);
+    $("btnRunBatch").disabled = !!(busy || a.transcribing);
+    if (!visible) return;
+    const known = p.bytes_total > 0;
+    const row = rows[p.file_index-1];
+    const done = p.bytes_done;
+    const percent = Math.min(100, Math.max(0, Number(p.percent) || 0));
+    const speed = p.active && p.speed > 0 && p.stalled < 5 ? p.speed : 0;
+    const eta = speed ? Math.ceil((p.bytes_total - done) / speed / 60) : 0;
+    let title = wifi ? "Wi-Fi 快传" : busy ? "蓝牙接收" : pending ? "等待补传" : waitingWifi ? "待 Wi-Fi 快传" : "已接收";
+    if (a.transcribing) title = "本机转写中";
+    else if (a.phone_until) title = "已暂停接收";
+    else if (p.active && row?.state === "verifying") title = "正在本机校验";
+    else if (p.active && row?.resume_from > 0 && row?.state === "receiving") title += " · 续传";
+    else if (p.active && row?.retrying && row.state === "receiving") title = "蓝牙补传";
+    $("transferTitle").textContent = title;
+    const detail = [];
+    if (known && p.active) {
+      detail.push(transferBytes(done)+" / "+transferBytes(p.bytes_total));
+      if (p.stalled >= 5) detail.push("已等候 "+p.stalled+" 秒");
+      else if (speed) detail.push(transferBytes(speed)+"/秒");
+      if (eta > 0 && !rows.some(x=>x.state==="retry")) detail.push("本轮约剩 "+eta+" 分钟");
+      detail.push("校验通过 "+(p.verified||0)+"/"+rows.length);
+    } else if (p.active) detail.push(p.message || "正在读取录音列表");
+    else {
+      if (a.transfer_ready) detail.push(a.transfer_ready+" 份已接收");
+      if (pending) detail.push(pending+" 份待补传");
+      if (!a.transcribing && pending) detail.push(a.message);
+      if (!pending && !a.transfer_ready && !waitingWifi && rows.length) detail.push("校验通过 "+(p.verified||0)+"/"+rows.length);
+    }
+    if (waitingWifi) detail.push(deferred.length+" 份 · "+transferBytes(wifiBytes)+(busy||pending||a.transcribing?" 待快传":" 留在胶囊"));
+    $("transferDetail").textContent = detail.filter(Boolean).join("  ·  ");
+    $("transferPercent").textContent = known && p.active ? percent+"%" : "";
+    show("transferTrack", known && p.active);
+    $("transferFill").style.width = percent+"%";
+    $("transferTrack").setAttribute("aria-valuenow", String(percent));
+    const labels = {waiting:"等待接收", receiving:"接收中", retry:"待补传",
+      verifying:"校验中", verified:"已校验", restart:"重新接收"};
+    const list = rows.length ? rows : (a.transfer_waiting || []).map(session_id=>({session_id,state:"retry"}));
+    for (const item of deferred) {
+      if (!list.some(row=>String(row.session_id)===String(item.session_id))) list.push({...item,state:"wifi"});
+    }
+    $("transferExpand").disabled = !list.length;
+    if (!list.length) panel.classList.remove("expanded");
+    $("transferExpand").setAttribute("aria-expanded", String(panel.classList.contains("expanded")));
+    $("transferRows").innerHTML = list.map(item=>{
+      const verified = item.state === "verified";
+      const stage = !p.active && !verified ? "retry" : item.state;
+      const ratio = verified ? 100 : Math.min(99, Math.floor(100*(item.received||0)/(item.size||1)));
+      const date = new Date(Number(item.session_id)*1000).toLocaleString("zh-CN",
+        {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
+      if(item.state==="wifi") return `<div class="transferRow"><time>${date}</time><span>${transferBytes(item.size)}</span><span>保留在胶囊</span><span>待快传</span></div>`;
+      const amount = item.size ? transferBytes(item.received)+" / "+transferBytes(item.size) : "等待读取大小";
+      return `<div class="transferRow"><time>${date}</time><span>${amount}</span>
+        <div class="transferMeter"><i style="width:${ratio}%"></i></div>
+        <span>${item.retrying && stage === "receiving" ? "补传 "+ratio+"%" : labels[stage]||"等待接收"}</span></div>`;
+    }).join("");
+  }
+
+  async function confirmWifi() {
+    const {ask_network} = await rpc("device.wifiCheck");
+    const field = ask_network ? `<label class="returnNetwork">当前 Wi-Fi 名称
+      <input class="input" id="returnSsid" required maxlength="32" autocomplete="off" placeholder="填写 Mac 已保存的网络名称">
+      <small>macOS 隐藏了当前网络名称。切换前会检查是否已保存，无需密码。</small></label>` : "";
+    const pending = state.auto.wifi_pending || [];
+    const switching = !!state.device?.sync_progress?.active;
+    const note = pending.length ? `有 ${pending.length} 份大录音，共 ${transferBytes(pending.reduce((n,x)=>n+x.size,0))}。将一并接收胶囊内尚未同步的录音。` : "";
+    modal(switching?"切换到 Wi-Fi 快传？":"开始 Wi-Fi 批量快传？", `<p>${note}${switching?"将先保存蓝牙进度。若设备不支持续传，当前录音将重新接收。":""}连接胶囊热点时，Mac 会暂时断网。</p>
+      ${field}<p>结束后会尝试恢复原网络。如未能恢复，请在 Mac 的 Wi-Fi 菜单重新连接。以后的自动同步仍使用蓝牙。</p>`,
+      async () => {
+        if (state.wifiStarting) return;
+        state.wifiStarting = true;
+        try {
+          const res = await rpc("device.syncStart", {mode:"wifi_manual",return_ssid:$("returnSsid")?.value || ""});
+          startJobMonitor(res.job_id,"正在准备 Wi-Fi 快传");
+          await poll();
+        } finally { state.wifiStarting = false; }
+      }, switching?"保存进度并快传":"开始批量快传");
+  }
+
+  async function pollTransfer() {
+    if (state.polling || state.transferPolling || document.hidden ||
+        (!state.device?.sync_progress?.active && state.auto.phase !== "receiving" && !state.activeJobId)) return;
+    state.transferPolling = true;
+    try {
+      const p = await rpc("device.transfer");
+      state.device.sync_progress = p;
+      renderTransfer(p);
+    } catch {
+      $("transferDetail").textContent = "正在重新读取传输状态";
+    } finally { state.transferPolling = false; }
+  }
+
+
   function renderDeviceSummary(){
     const d=state.device, a=state.auto;
     $("devDot").classList.toggle("online",!!d.connected);
@@ -211,7 +339,7 @@
     $("activity").textContent=(a.enabled||a.scheduled) && ["recording","finishing","transcribing","receiving"].includes(a.phase)?a.message:"";
     $("btnRunBatch").disabled=!!a.transcribing;
     $("btnSidebarSync").disabled=!!a.phone_until||a.scheduled||!!a.transcribing||a.phase==="receiving";
-    renderDeviceSettings();showOrganization();
+    renderDeviceSettings();showOrganization();renderTransfer(d.sync_progress);
   }
   function renderDeviceSettings(){
     const d=state.device,a=state.auto;
@@ -435,17 +563,20 @@
         const self=t.speaker===state.speakers.self_display_name||t.speaker.includes("（我）")||t.speaker==="我";
         const name=self?"我":t.speaker.replace("未标记说话人","说话人 ");
         const avatar=self?"我":t.is_anonymous?name.match(/\d+$/)?.[0]||"?" :name.slice(0,1);
-        return `<div class="turn-row ${self?"self":""}" data-turn-offset="${t.offset_sec}">
+        const clip=x.playback_ranges?.[i];
+        return `<div class="turn-row ${self?"self":""}" data-turn-offset="${clip?.[0]??t.offset_sec}">
           <span class="avatar">${esc(avatar)}</span>
           <div><div class="turn-meta">
             <strong>${mark(name,q)}</strong>
-            <button class="timestamp" title="从这里回听" data-turn="${i}" ${x.raw_audio_exists?"":"disabled"}>${icon("play")}${esc(t.wall_time)}</button>
+            <button class="timestamp" title="从这里连续播放" data-continuous="${i}" ${x.raw_audio_exists?"":"disabled"}>${esc(t.wall_time)}</button>
+            ${clip&&x.raw_audio_exists?`<button class="clipPlay" data-turn="${i}" title="只听这段，结束后自动停止">${icon("play")}听这段</button>`:""}
             <button class="hover" data-fix="${i}">${t.is_anonymous?"标注姓名":"纠正"}</button>
             <button class="hover right" title="摘录到个人心得" aria-label="摘录到个人心得" data-quote="${i}">${icon("note")}</button>
           </div><div class="turn-body">${mark(t.text,q)}</div></div>
         </div>`;
       }).join("")||'<div class="empty-state">没有识别出文字，可以直接回听原音。</div>'}</div>`;
     $("editSummary").onclick=()=>editSession(x);
+    updateAudio(state.audioState);
     if(q){
       const hit=box.querySelector(".turn-body mark");
       if(hit)box.scrollTop=Math.max(0,hit.getBoundingClientRect().top-box.getBoundingClientRect().top-72);
@@ -601,7 +732,22 @@
       ${x.raw_audio_exists?`<button type="button" class="btn danger eraseMore" data-erase="${esc(x.episode_filename)}">${icon("trash")}删除整份原音</button>`:""}`);
   }
   const isCurrentAudio=()=>state.currentEpisode&&state.currentEpisode.episode_filename===state.audioState.episode_filename&&(state.audioState.playing||state.audioState.paused);
+  function clipActive(x,i){
+    return state.turnClip?.episode===x.episode_filename && state.turnClip.index===i;
+  }
+  async function playTurn(x,i){
+    if(isCurrentAudio() && clipActive(x,i))return postNative({kind:"audio",action:"togglePause"});
+    const clip=x.playback_ranges?.[i];
+    if(!clip || !(clip[1]-clip[0]>0.1))return;
+    state.turnClip={episode:x.episode_filename,index:i};
+    $("abEpisodeTitle").textContent=x.title+" · "+x.turns[i].wall_time;
+    try{
+      await postNative({kind:"audio",action:"play",episodeFilename:x.episode_filename,
+        offsetSec:clip[0],durationSec:clip[1]-clip[0]});
+    }catch(error){state.turnClip=null;throw error;}
+  }
   async function playAt(x,offset){
+    state.turnClip=null;
     $("abEpisodeTitle").textContent=x.title;
     const end=start(x)+lengthOf(x);
     offset=Math.min(Math.max(start(x),offset),Math.max(start(x),end-0.2));
@@ -628,15 +774,32 @@
       $("play").setAttribute("aria-label",current&&st.playing?"暂停":"播放");
       if(document.activeElement!==$("seek")||!$("seek").matches(":active"))progress(current?Math.max(0,st.offset_sec-start(state.currentEpisode)):0);
     }
-    if(inline)highlightPlayingTurn(st.offset_sec);
+    const clip=inline && state.turnClip?.episode===state.currentEpisode.episode_filename ? state.turnClip.index : null;
+    const prev=document.querySelector(".clipPlay.active");
+    const button=clip==null?null:document.querySelector(`[data-turn="${clip}"]`);
+    if(prev && prev!==button){
+      prev.classList.remove("active");
+      prev.innerHTML=icon("play")+"听这段";
+      delete prev.dataset.label;
+    }
+    if(button){
+      const label=st.paused?"继续":"暂停";
+      if(button.dataset.label!==label){
+        button.dataset.label=label;
+        button.classList.add("active");
+        button.innerHTML=icon(st.paused?"play":"pause")+label;
+      }
+    }
+    if(inline)highlightPlayingTurn(st.offset_sec,clip);
     else document.querySelector(".turn-row.playing")?.classList.remove("playing");
   }
   window.__onNativeAudioState=st=>{
     state.audioState=st;
+    if(st.ended||st.error||(!st.playing&&!st.paused))state.turnClip=null;
     if(st.error)toast(st.error,"error");
     updateAudio(st);
   };
-  function highlightPlayingTurn(sec){
+  function highlightPlayingTurn(sec,clip){
     const rows=$("readerTurnsList")?.children;
     if(!rows?.length)return;
     let lo=0,hi=rows.length;
@@ -645,7 +808,7 @@
       if(Number(rows[m].dataset.turnOffset)<=sec+0.2)lo=m+1;
       else hi=m;
     }
-    const active=rows[lo-1],prev=document.querySelector(".turn-row.playing");
+    const active=rows[clip??(lo-1)],prev=document.querySelector(".turn-row.playing");
     if(prev===active)return;
     prev?.classList.remove("playing");
     active?.classList.add("playing");
@@ -1066,7 +1229,11 @@
       if(d.group!=null){state.group=["",...state.hotwords.groups][Number(d.group)];renderHotwords();}
       if(d.term!=null)termForm(state.hotwords.terms[Number(d.term)]);
       if(d.rule)await words(h=>delete h.replacements[d.rule]);
-      if(d.turn!=null)await playAt(x,x.turns[Number(d.turn)].offset_sec);
+      if(d.turn!=null)await playTurn(x,Number(d.turn));
+      if(d.continuous!=null){
+        const i=Number(d.continuous);
+        await playAt(x,x.playback_ranges?.[i]?.[0]??x.turns[i].offset_sec);
+      }
       if(d.quote!=null){
         const t=x.turns[Number(d.quote)];
         editNote(x,`[${t.wall_time}] ${t.speaker}　${t.text}`);
@@ -1300,13 +1467,15 @@
     const banner = document.getElementById("jobBanner");
     const msgEl = document.getElementById("jobMessage");
     const fillEl = document.getElementById("jobBarFill");
-    banner.classList.remove("hidden");
+    banner.classList.toggle("hidden",jobId.startsWith("notepin_"));
     msgEl.textContent = initialText || "正在执行后台任务…";
     fillEl.style.width = "10%";
 
     const timer = setInterval(async () => {
       try {
+        if (state.activeJobId !== jobId) return clearInterval(timer);
         const job = await rpc("jobs.get", { job_id: jobId });
+        if (state.activeJobId !== jobId) return clearInterval(timer);
         msgEl.textContent = job.message || "正在处理…";
         fillEl.style.width = Math.max(8, Math.min(100, Number(job.percent) || 15)) + "%";
         if (job.status === "done") {
@@ -1324,6 +1493,7 @@
         }
       } catch (err) {
         clearInterval(timer);
+        if (state.activeJobId !== jobId) return;
         state.activeJobId = null;
         banner.classList.add("hidden");
       }
@@ -1583,9 +1753,11 @@
     // System & NotePin controls
     document.getElementById("btnSysConnect").addEventListener("click", handleConnectNotePin);
     document.getElementById("btnSysBleSync").addEventListener("click", () => handleSyncNotePin("ble"));
-    $("btnSysWifiSync").onclick=()=>modal("切换到胶囊热点？",
-      "<p>快传会中断 Mac 当前的 Wi-Fi，结束后可能需要手动重新连接。日常自动同步只用蓝牙。</p>",
-      ()=>handleSyncNotePin("wifi_manual"),"继续快传");
+    $("btnSysWifiSync").onclick = $("switchWifi").onclick = safe(confirmWifi);
+    $("transferExpand").onclick = () => {
+      const expanded = $("transferPanel").classList.toggle("expanded");
+      $("transferExpand").setAttribute("aria-expanded", String(expanded));
+    };
     document.getElementById("btnSysDisconnect").addEventListener("click", async () => {
       try {
         await rpc("device.disconnect");
@@ -1680,6 +1852,6 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     bindEvents();
-    reloadAll(false).then(()=>setInterval(poll,4000));
+    reloadAll(false).then(()=>{setInterval(poll,4000);setInterval(pollTransfer,1000);});
   });
 })();

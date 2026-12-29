@@ -9,11 +9,12 @@ from dashboard import scheduler
 
 DEFAULT = {
     "enabled": False, "mode": "smart", "interval": 300,
-    "disconnect": True,
+    "disconnect": True, "ble_max_mb": 10,
     "threshold": 20, "night": False, "quiet_start": "23:00", "quiet_end": "07:00",
     "reconnect": True, "history": True, "idle_minutes": 0,
 }
 OPTIONS = {"mode": ("smart", "instant"), "interval": (30, 60, 120, 300),
+           "ble_max_mb": (5, 10, 20, 50, 100, 0),
            "threshold": (0, 10, 15, 20, 30),
            "idle_minutes": (0, 15, 30, 60, 120)}
 

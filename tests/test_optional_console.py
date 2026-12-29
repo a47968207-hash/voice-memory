@@ -101,6 +101,25 @@ class OptionalConsoleTests(unittest.TestCase):
         self.assertFalse(json.loads(config.read_text())["enabled"])
         self.assertFalse(scheduler.watcher_running(self.root))
 
+    def test_wifi_command_needs_manual_confirmation_and_processes_verified_audio(self):
+        from notepin import wifi_transfer
+        state = {"has_pem_keys": True, "serial_tail": "0000"}
+        result = {"ok": True, "mode": "wifi_manual", "requested": {4: 50_149_632},
+                  "files": [{"session_id": 4, "status": "new"}]}
+        with patch.dict(sys.modules, {"bleak": MagicMock(), "websockets": MagicMock(),
+                                     "websockets.asyncio": MagicMock(), "websockets.asyncio.server": MagicMock()}), \
+                patch.object(driver, "get_driver_status", return_value=state), \
+                patch.object(autosync.AutoSync, "pending", return_value=True), \
+                patch.object(autosync.AutoSync, "process_local", return_value=True) as process, \
+                patch.object(wifi_transfer, "sync_notepin_wifi_manual", return_value=result) as receive, \
+                patch("builtins.input", side_effect=["", "yes", "Demo"]):
+            self.assertEqual(watch_notepin.main(["--wifi-once"]), 0)
+            receive.assert_not_called()
+            self.assertEqual(watch_notepin.main(["--wifi-once"]), 0)
+            self.assertEqual(receive.call_args.kwargs["return_ssid"], "Demo")
+            process.assert_called_once()
+            self.assertEqual(json.loads((self.root / "config/transfer_queue.json").read_text())["ready"], ["4"])
+
     def test_select_local_directories_independently(self):
         direct = self.root / "device/recordings"
         legacy = self.root / "openpin/recordings"

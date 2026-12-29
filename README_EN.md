@@ -4,9 +4,19 @@
 
 I often work through ideas on my walk home. Months later, when preparing a talk, I could still find my conclusion in my notes. The example that had convinced me was missing. I wanted to keep the original recording alongside the words, whether I was thinking out loud or discussing a problem with colleagues.
 
-[Open Pin](https://github.com/Obednal97/OpenPin) inspired the automatic transfer from PLAUD NotePin S. With the receiver running, Voice Memory waits for the recording to finish saving, retrieves it over Bluetooth and transcribes it locally. If you use an iPhone or Apple Watch, you can import Voice Memos already on your Mac.
+[Open Pin](https://github.com/Obednal97/OpenPin) inspired the automatic transfer from PLAUD NotePin S. By default, Voice Memory receives completed recordings up to 10 MB over Bluetooth and transcribes them on your Mac. Larger files stay on the recorder until you start a Wi-Fi transfer. If you use an iPhone or Apple Watch, you can import Voice Memos already on your Mac.
 
-[中文说明](README.md) · [NotePin S](#notepin) · [Scheduling](#schedule) · [Optional console](#console) · [Updates](#upgrade)
+[中文说明](README.md) · [NotePin S](#notepin) · [Scheduling](#schedule) · [Optional console](#console) · [Preview and customize](docs/CONSOLE.md#english) · [Updates](#upgrade)
+
+## Find the discussion behind a phrase
+
+Remember someone mentioning five empty chairs? Search for that phrase, play just the matching turn and check why the group chose to improve waitlist notifications. The optional console shows the recording, transcript and related notes together. This book club example uses fictional data.
+
+![The optional console showing a conversation, summary, waveform and per-turn playback controls](docs/assets/console-overview.png)
+
+With Python 3 and a checkout, run `python3 scripts/preview_console.py` to explore the interface offline. You can change the layout, colors, search and reading behavior. [See the design rationale and working examples](docs/CONSOLE.md#english).
+
+## Standalone command line
 
 ![Transcribing synthetic Mandarin speech, extracting a clip and keeping a note after sync](assets/demo.gif)
 
@@ -62,6 +72,13 @@ Pair your device in Open Pin on this Mac first. Leave Open Pin installed during 
 
 Allow Bluetooth access for your terminal and keep the Mac awake and in range. The receiver waits for a stable file size, verifies the transfer and retries after disconnections. Look in `episodes/` for transcripts. Press Ctrl+C to stop. Run one receiver at a time.
 
+The command-line receiver uses the saved Bluetooth size limit, or 10 MB by default. Append `--ble-max-mb 20` to change it for one run or `--ble-max-mb 0` to remove the limit. For a one-time Wi-Fi transfer, stop the receiver and run the commands below. These install the optional transfer dependencies without building the console. The second command asks before switching networks, transcribes verified recordings and exits.
+
+```bash
+.venv/bin/python -m pip install -r requirements-console.txt
+.venv/bin/python scripts/watch_notepin.py --wifi-once
+```
+
 ## Local audio
 
 Enable iCloud Voice Memos on your devices or copy audio into `inbox/`. Check the sources in `config/settings.json`. For Apple recordings alone, disable both `openpin.enabled` and `notepin_driver.enabled`. For manual imports only, also disable `apple_voice_memos.enabled`. To recognize your own voice, enroll from a solo recording. Run the second command without `--latest` to process the remaining files.
@@ -90,6 +107,12 @@ Omitted fields keep their values. Use `--remark ""` to clear a note. Editing a p
 
 The receiver processes completed NotePin recordings over Bluetooth. A separate scheduled job checks all enabled sources on the Mac. It also checks the recorder if the command-line receiver is running or the optional console is installed for this checkout. Automatic transfers do not switch Wi-Fi networks.
 
+Under **更多 → 蓝牙与节能设置 → 蓝牙单份上限**, choose 5, 10, 20, 50 or 100 MB or remove the limit. Immediate, scheduled and manual Bluetooth transfers use this limit. Local Apple Voice Memos are unaffected. The transfer bar shows the count and size of larger files. Select **Wi-Fi 批量快传** and confirm to receive all missing recordings. Interrupted large files wait for the next manual Wi-Fi transfer.
+
+In the optional console, expand the transfer bar to see each recording, bytes received, speed, estimated time for the current pass, and verification status. The Mac checks the recording ID, packet offsets, file size, Opus frame count and decoded sample count. With end field 160, a matching end marker and tail plus successful local checks allow transcription after a single transfer. The original stays on the recorder. If data is missing or damaged, the receiver retries when the recorder is idle. Persistent failures are retried at increasing intervals without blocking other recordings. Bluetooth transfers have no overall time limit. After a disconnect, the receiver checks an overlapping range before resuming. If the device rejects the range or the data differs, the receiver restarts that file and skips verified recordings.
+
+Select **Wi-Fi 快传** to switch manually. The Mac temporarily joins the recorder’s hotspot and may lose internet access. If macOS hides the network name, enter the current saved Wi-Fi name. No password is needed. Voice Memory tries to reconnect and checks the result even after a failed transfer. If recovery fails, rejoin the original network from the Mac Wi-Fi menu.
+
 New configurations use **20:30** once scheduling is enabled. Existing schedules keep their times. Edit `batch_schedule_times` in `config/settings.json` and reinstall to change the times.
 
 ```bash
@@ -101,6 +124,8 @@ Use `bash scripts/install_schedule.sh uninstall` to turn off scheduling. The bas
 
 <a id="console"></a>
 ## Optional macOS console
+
+I usually remember a phrase, a speaker or an approximate date. The console lets me find a conversation across recording sources and listen without leaving the transcript. Transfer progress appears when needed. Device and automation settings live under 更多 (More). [Explore the UI and adapt it](docs/CONSOLE.md#english).
 
 Install the Xcode command line tools and run the `--console` setup above. Keep this checkout in place because the app uses its Python environment.
 
@@ -140,7 +165,7 @@ Choose “This is me” to correct a speaker in one session. After 30 seconds wi
 
 ### Find sessions and manage original audio
 
-Search by subject, date, speaker or transcript and select a timestamp to listen. To delete a recording, use the trash button in All Sessions. The confirmation shows all sessions sharing that audio file. This permanently deletes the app’s original audio, received copies and pending speaker samples. Linked sessions and their text are deleted by default. Clear the checkbox to keep them. Future imports skip byte-identical copies of deleted recordings. Enrolled voices, separate notes, exports and external source files are preserved.
+Search by subject, date, speaker or transcript. Select **听这段** to play just one turn, pause or resume. Select another turn to switch. Timestamps and the waveform start continuous playback. Older transcripts only store start times in whole seconds, so playback boundaries are approximate. To delete a recording, use the trash button in All Sessions. The confirmation shows all sessions sharing that audio file. This permanently deletes the app’s original audio, received copies and pending speaker samples. Linked sessions and their text are deleted by default. Clear the checkbox to keep them. Future imports skip byte-identical copies of deleted recordings. Enrolled voices, separate notes, exports and external source files are preserved.
 
 <a id="knowledge"></a>
 ### Optional summaries and knowledge notes

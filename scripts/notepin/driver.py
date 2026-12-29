@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-from .audio import BleDecryptError, decrypt_ble_file, verify_decoded_ogg, wrap_opus_ogg
+from .audio import BleDecryptError, VerificationUnavailable, decrypt_ble_file, verify_decoded_ogg, wrap_opus_ogg
 from .ble_proto import (
     BLE_NOTIFY_UUID as N,
     BLE_SERVICE_UUID,
@@ -70,6 +70,7 @@ from .crypto import (
     open_session_blob,
 )
 from .scanner import parse_manufacturer_data
+from .transfer import Progress, ResumeFile, overlap_matches, publish_snapshot, resume_start
 
 _END_OFFSET = 0xFFFFFFFF
 _RECV_POLL_S = 2.0
@@ -204,7 +205,7 @@ def _get_loop() -> asyncio.AbstractEventLoop:
     return _loop
 
 
-def _run_async(coro, timeout: float = 120.0, lock_timeout: Optional[float] = None):
+def _run_async(coro, timeout: Optional[float] = 120.0, lock_timeout: Optional[float] = None):
     def wait():
         task = asyncio.run_coroutine_threadsafe(coro, _get_loop())
         try:
@@ -414,38 +415,15 @@ async def _find_target_device_async() -> Dict[str, Any]:
     return {"found": False}
 
 
-def _session_ok(psid: int, want: Optional[int], file_meta: Dict[str, Any], first_data: bool) -> bool:
-    if want is not None and psid == want:
-        if first_data and "sid_filter" not in file_meta:
-            file_meta["sid_filter"] = True
-        return True
-    if want is None:
-        return False
-    state = file_meta.get("sid_filter")
-    if state is None and first_data:
-        file_meta["sid_filter"] = False
-        return True
-    return state is False
-
-
-def _offsets_checked(off: int, have: int, file_meta: Dict[str, Any]) -> bool:
-    state = file_meta.get("offset_check")
-    if state is not None:
-        return bool(state)
-    samples = file_meta.setdefault("offset_samples", [])
-    samples.append((off, have))
-    if off != have:
-        file_meta["offset_check"] = False
-    elif len(samples) >= 2:
-        file_meta["offset_check"] = True
-    return False
-
-
 def _on_file_data(dd: bytes, file_data: bytearray, file_done: asyncio.Event, file_meta: Dict[str, Any]) -> None:
     psid, off = struct.unpack_from("<II", dd, 1)
     want = file_meta.get("sid")
-    if not _session_ok(psid, want, file_meta, first_data=(off != _END_OFFSET)):
-        file_meta["stray"] = file_meta.get("stray", 0) + 1
+    if want is None or file_meta.get("end"):
+        return
+    if psid != want:
+        # A previous recording can still be draining when the next request starts.
+        field = "stray" if file_meta.get("sid_filter") else "discarded_before_start"
+        file_meta[field] = file_meta.get(field, 0) + 1
         return
     if off == _END_OFFSET:
         file_meta["end"] = True
@@ -454,18 +432,36 @@ def _on_file_data(dd: bytes, file_data: bytearray, file_done: asyncio.Event, fil
         file_meta["end_sid"] = psid
         file_done.set()
         return
-    if file_meta.get("gap"):
+    if file_meta.get("tail") or file_meta.get("gap") or file_meta.get("invalid"):
+        return
+    if not dd[9] or len(dd) < 10 + dd[9]:
+        file_meta["invalid"] = "invalid_length"
+        file_done.set()
         return
     payload = dd[10 : 10 + dd[9]]
     have = len(file_data)
-    if not _offsets_checked(off, have, file_meta) or off == have:
-        file_data.extend(payload)
-    elif off < have:
-        file_meta["duplicates"] = file_meta.get("duplicates", 0) + 1
-        file_data.extend(payload[have - off :])
-    else:
+    start = file_meta.get("start", 0)
+    if start and (off < start or (not file_meta.get("sid_filter") and off != start)):
+        file_meta["invalid"] = "range_mismatch"
+        file_done.set()
+        return
+    if off > have:
         file_meta["gap"] = (off, have)
         file_done.set()
+        return
+    if off + len(payload) > file_meta.get("size", 0xFFFFFFFF):
+        file_meta["invalid"] = "size_exceeded"
+        file_done.set()
+        return
+    overlap = min(have - off, len(payload))
+    if overlap:
+        if file_data[off:off + overlap] != payload[:overlap]:
+            file_meta["invalid"] = "range_mismatch"
+            file_done.set()
+            return
+        file_meta["duplicates"] = file_meta.get("duplicates", 0) + 1
+    file_meta.update(sid_filter=True, offset_check=True)
+    file_data.extend(payload[overlap:])
 
 
 # 未经请求的通知只用于唤醒接收器。录音状态和文件是否完整仍由设备回读确认。
@@ -491,15 +487,16 @@ def _make_notify_handler(cipher, nonce: bytes, aad: bytes, cmd_evt: asyncio.Even
             cid = struct.unpack_from("<H", dd, 1)[0] if len(dd) >= 3 else 0
             if cid == 29:
                 tail_sid = struct.unpack_from("<I", dd, 3)[0] if len(dd) >= 7 else None
-                if _session_ok(tail_sid or 0, file_meta.get("sid"), file_meta, first_data=False):
+                if tail_sid is not None and tail_sid == file_meta.get("sid"):
                     file_meta["tail"] = True
                     file_meta["tail_sid"] = tail_sid
                     if len(dd) >= 9:
                         file_meta["tail_crc"] = struct.unpack_from("<H", dd, 7)[0]
                     file_done.set()
             elif cid == 28 and len(dd) >= 8:
-                file_meta["start_status"] = dd[7]
-                file_meta["start_sid"] = struct.unpack_from("<I", dd, 3)[0]
+                start_sid = struct.unpack_from("<I", dd, 3)[0]
+                if start_sid == file_meta.get("sid"):
+                    file_meta.update(start_status=dd[7], start_sid=start_sid)
             if cid == 26:
                 _device_state.setdefault("file_list_packets", []).append(bytes(dd))
             expected = _device_state.get("expected_cmd_id")
@@ -974,7 +971,6 @@ def finalize_verified_recording(
     except OSError as exc:
         return {"session_id": sid, "status": "write_failed", "error": str(exc)}
 
-    partial_path.unlink(missing_ok=True)
     try:
         opus_frames = decrypt_ble_file(raw_encrypted, app_rsa_keys)
     except BleDecryptError as exc:
@@ -992,8 +988,12 @@ def finalize_verified_recording(
     except OSError as exc:
         return {"session_id": sid, "status": "write_failed", "error": str(exc)}
 
-    dec_ok, verified_dur, dec_err = verify_decoded_ogg(tmp_ogg)
-    if expected_duration is not None and abs(verified_dur - expected_duration) > 0.025:
+    try:
+        dec_ok, verified_dur, dec_err = verify_decoded_ogg(tmp_ogg)
+    except VerificationUnavailable as exc:
+        return {"session_id": sid, "status": "verification_unavailable", "error": str(exc)}
+    if expected_duration is not None and (len(opus_frames) != len(raw_encrypted) - 512
+                                          or verified_dur != expected_duration):
         dec_ok, dec_err = False, "录音时长与音频帧数不一致"
     if not dec_ok:
         q_ogg = quar_dir / f"{sid}_corrupt.ogg"
@@ -1039,6 +1039,8 @@ def finalize_verified_recording(
     }
     _atomic_write_json_0600(rec_dir / f"{sid}.metadata.json", meta_payload)
     _atomic_write_json_0600(rec_dir / f"{sid}.complete.json", complete_payload)
+    for path in (partial_path, staging_dir / f"{sid}.resume"):
+        path.unlink(missing_ok=True)
 
     if len(raw_encrypted) <= 500_000 and not keep_encrypted:
         enc_path.unlink(missing_ok=True)
@@ -1073,24 +1075,190 @@ def _existing_local_ogg_paths(sid: int) -> Optional[Path]:
     return None
 
 
-def _confirmed_end_160(sid: int, size: int, raw: bytes, meta: dict, previous: Path) -> bool:
-    """部分 NotePin S 返回 160。仅在同一录音连续两次收到完全相同的完整文件时尝试解码。"""
-    if not (meta.get("end_error") == 160 and meta.get("end") and meta.get("tail")
-            and meta.get("start_status") == 0 and meta.get("sid_filter") and meta.get("offset_check")
-            and meta.get("end_sid") == sid and meta.get("tail_sid") == sid and meta.get("start_sid") == sid
-            and not meta.get("gap") and not meta.get("stray")
-            and size > 512 and (size - 512) % 80 == 0 and len(raw) == size):
-        return False
-    if not previous.is_file() or previous.is_symlink() or previous.stat().st_size != size:
-        return False
-    with previous.open("rb") as f:
-        for start in range(0, size, 65536):
-            if f.read(65536) != raw[start:start+65536]:
-                return False
-    return True
+def _ble_integrity_error(sid: int, size: int, received: int, meta: dict) -> Optional[str]:
+    """Check the NotePin S transfer before attempting to decode the recording."""
+    if meta.get("invalid") or meta.get("gap"):
+        return meta.get("invalid") or "data_gap"
+    if received != size:
+        return "incomplete_transfer"
+    if size <= 512 or (size - 512) % 80:
+        return "invalid_frame_length"
+    if not meta.get("sid_filter") or not meta.get("offset_check") or meta.get("stray"):
+        return "unconfirmed_offsets"
+    if meta.get("start_sid") != sid or meta.get("start_status") != 0:
+        return "invalid_start"
+    if meta.get("tail") and meta.get("tail_sid") != sid:
+        return "invalid_tail"
+    if meta.get("end"):
+        if meta.get("end_sid") != sid or meta.get("end_error") not in (0, 160):
+            return "invalid_end"
+        # The meaning of 160 is undocumented. Require both matching notifications.
+        if meta["end_error"] == 160 and not meta.get("tail"):
+            return "missing_tail"
+    elif not meta.get("tail") or meta.get("end_error") is not None:
+        return "missing_end"
+    return None
 
 
-async def _sync_ble_files_async(auto_delete_from_device: bool = False, stable_files: Optional[Dict[int, int]] = None) -> Dict[str, Any]:
+def _publish_ble(payload):
+    _sync_progress.update(payload)
+    publish_snapshot(get_staging_dir(), payload)
+
+
+async def _receive_attempt(sid, size, cache, prefix, meter):
+    """Only an idle stream times out. Keep the prefix on disconnect or cancellation."""
+    start = resume_start(prefix, size)
+    client = _device_state["client"]
+    data = _device_state["file_data"]
+    done = _device_state["file_done"]
+    meta = _device_state["file_meta"]
+    data.clear()
+    data.extend(prefix[:start])
+    done.clear()
+    meta.clear()
+    meta.update(sid=sid, start=start, size=size)
+    _key, nonce, aad = _device_state["session_keys"]
+    _device_state["seq"] += 1
+    cmd = bytes([1, 28, 0]) + struct.pack("<III", sid, start, size)
+    ct = _device_state["cipher"].encrypt(nonce, struct.pack("<I", _device_state["seq"]) + cmd, aad)
+    last = start
+    began = changed = time.monotonic()
+    error = None
+    meter.update(sid, start, start=start, force=True)
+    try:
+        await asyncio.wait_for(client.write_gatt_char(W, ct, response=False), timeout=15)
+        while not done.is_set():
+            if _sync_abort:
+                error = "aborted"
+                break
+            try:
+                await asyncio.wait_for(done.wait(), timeout=_RECV_POLL_S)
+            except TimeoutError:
+                now = time.monotonic()
+                if not _device_state.get("connected") or _device_state.get("file_data") is not data:
+                    error = "disconnected"
+                    break
+                if not overlap_matches(prefix, data, start):
+                    error = "range_mismatch"
+                    break
+                if meta.get("start_status") not in (None, 0) and len(data) == start and now - began >= _REFUSED_GRACE_S:
+                    error = "refused"
+                    break
+                if len(data) > last:
+                    changed, last = now, len(data)
+                    if meta.get("offset_check") and meta.get("sid_filter") and len(data) < size:
+                        cache.save(data)
+                elif now - changed >= _STALL_TIMEOUT_S:
+                    error = "stalled"
+                    break
+                meter.update(sid, len(data), start=start)
+        # The end marker and the session tail may arrive in either order.
+        if not error and (meta.get("end") or meta.get("tail")) and len(data) == size:
+            for _ in range(int(_TAIL_WAIT_S / 0.1)):
+                if (meta.get("end") and meta.get("tail")) or not _device_state.get("connected"):
+                    break
+                await asyncio.sleep(0.1)
+        error = error or meta.get("invalid") or ("data_gap" if meta.get("gap") else None)
+        if not overlap_matches(prefix, data, start):
+            error = "range_mismatch"
+        if start and not error:
+            if meta.get("start_status") not in (None, 0):
+                error = "refused"
+            elif len(data) == size and (meta.get("start_sid") != sid or not meta.get("offset_check")):
+                error = "range_mismatch"
+            elif len(data) == start:
+                error = "refused"
+            elif len(data) < size:
+                # An early end on a valid range must not discard the progress already saved.
+                error = "incomplete_transfer"
+        snap = dict(meta)
+        return bytes(data), snap, error
+    except BaseException:
+        error = "interrupted"
+        raise
+    finally:
+        meta["sid"] = None
+        if (meta.get("offset_check") and meta.get("sid_filter") and not meta.get("invalid")
+                and overlap_matches(prefix, data, start) and len(data) < size):
+            cache.save(data, force=True)
+        if error and _device_state.get("connected"):
+            try:
+                await asyncio.wait_for(_send_cmd_async(bytes([1, 30, 0]), timeout=2.0), timeout=4)
+            except Exception:
+                pass
+
+
+async def _receive_file(sid, size, meter):
+    cache = ResumeFile(get_staging_dir(), sid, size, _device_state.get("serial_number") or "")
+    prefix = cache.load()
+    start = resume_start(prefix, size)
+    if not start and cache.saved:
+        cache.clear()
+    raw, meta, error = await _receive_attempt(sid, size, cache, prefix, meter)
+    if start and (error in ("range_mismatch", "refused", "size_exceeded")
+                  or (error == "stalled" and len(raw) <= len(prefix))):
+        if _sync_abort or not _device_state.get("connected") or await _active_recording_async():
+            return raw, meta, error
+        meter.update(sid, 0, "restart")
+        cache.clear()
+        raw, meta, error = await _receive_attempt(sid, size, cache, b"", meter)
+    return raw, meta, error
+
+
+async def _receive_checked_ble(sid, size, meter, keys, serial):
+    """Retry one suspect transfer. Leave disconnects and local failures to the scheduler."""
+    transfer_seconds = verify_seconds = 0.0
+    retry_reason = None
+    for attempt in (1, 2):
+        row = meter.rows[sid]
+        row["retrying"] = attempt > 1
+        started = time.monotonic()
+        raw, meta, interrupted = await _receive_file(sid, size, meter)
+        transfer_seconds += time.monotonic() - started
+        meter.update(sid, len(raw), "verifying")
+        checking = time.monotonic()
+        issue = interrupted or _ble_integrity_error(sid, size, len(raw), meta)
+        if issue:
+            entry = {
+                "session_id": sid, "status": "partial", "reason": issue,
+                "received": len(raw), "expected": size,
+                "flags": {k: meta[k] for k in ("sid_filter", "offset_check", "discarded_before_start",
+                          "end", "end_error", "tail", "start_status", "gap", "duplicates", "stray",
+                          "end_sid", "tail_sid", "start_sid", "end_packet_size") if k in meta},
+            }
+        else:
+            # Each 80-byte frame represents exactly 20 ms, after the 512-byte header.
+            entry = finalize_verified_recording(
+                sid=sid, raw_encrypted=raw, app_rsa_keys=keys, transfer_mode="ble",
+                serial_tail_str=serial, expected_duration=(size - 512) / 4000,
+            )
+        verify_seconds += time.monotonic() - checking
+        ok = entry["status"] == "new"
+        entry.update(attempts=attempt, end_code=meta.get("end_error"), resumed=bool(meta.get("start")),
+                     transfer_seconds=round(transfer_seconds, 3), verification_seconds=round(verify_seconds, 3))
+        if retry_reason:
+            entry["retry_reason"] = retry_reason
+        if ok:
+            entry["verification"] = "local"
+            meter.update(sid, size, "verified")
+            break
+
+        # Never reuse bytes from a failed full decode. A short contiguous prefix can resume.
+        if len(raw) >= size or issue in ("range_mismatch", "size_exceeded", "unconfirmed_offsets"):
+            (get_staging_dir() / f"{sid}.resume").unlink(missing_ok=True)
+        can_retry = (entry["status"] in ("partial", "decrypt_failed", "quarantined_corrupt")
+                     and issue not in ("aborted", "refused", "disconnected", "stalled", "invalid_frame_length"))
+        if (attempt == 2 or not can_retry or _sync_abort or not _device_state.get("connected")
+                or await _active_recording_async()):
+            meter.update(sid, len(raw), "retry")
+            break
+        retry_reason = issue or entry["status"]
+        meter.update(sid, 0, "restart")
+    return entry
+
+
+async def _sync_ble_files_async(auto_delete_from_device: bool = False,
+                                stable_files: Optional[Dict[int, int]] = None, max_bytes: int = 0) -> Dict[str, Any]:
     global _sync_abort
     if not _device_state.get("connected"):
         conn_res = await _connect_async()
@@ -1123,6 +1291,7 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False, stable_fi
     deleted_ids = {str(x) for x in (load_device_state().get("deleted_ids") or [])}
     results: List[Dict[str, Any]] = []
     to_download: List[Dict[str, Any]] = []
+    deferred: Dict[int, int] = {}
 
     for f in files:
         sid = int(f["session_id"])
@@ -1141,39 +1310,25 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False, stable_fi
                 }
             )
             continue
+        if max_bytes and int(f["size"]) > max_bytes:
+            deferred[sid] = int(f["size"])
+            continue
         to_download.append(f)
 
     count = len(to_download)
-    total_bytes = sum(max(0, int(x["size"])) for x in to_download)
-    done_bytes = 0
     sn_tail = serial_tail(_device_state.get("serial_number"))
 
     if count == 0:
-        _sync_progress.update({"message": "所有硬件录音均已同步到本机", "percent": 100})
-        return {"ok": True, "files": results, "downloaded_count": 0, "already_present_count": len(results)}
+        message = f"{len(deferred)} 份待 Wi-Fi 快传" if deferred else "所有硬件录音均已同步到本机"
+        _sync_progress.update({"message": message, "percent": 100})
+        return {"ok": True, "files": results, "downloaded_count": 0, "already_present_count": len(results),
+                "deferred": deferred}
 
-    def _report(idx: int, cur_recv: int) -> None:
-        bd = min(done_bytes + cur_recv, total_bytes)
-        pct = round((bd / total_bytes) * 100) if total_bytes > 0 else round((idx / count) * 100)
-        _sync_progress.update(
-            {
-                "active": True,
-                "mode": "ble",
-                "message": f"正在通过蓝牙同步第 {idx}/{count} 条录音（{bd // 1024} / {max(1, total_bytes // 1024)} KB）…",
-                "percent": max(3, min(99, pct)),
-                "file_index": idx,
-                "file_count": count,
-                "bytes_done": bd,
-                "bytes_total": total_bytes,
-            }
-        )
-
+    meter = Progress("ble", to_download, _publish_ble)
     verified_exact_sids: List[int] = []
     aborted = False
 
-    for i, f in enumerate(to_download):
-        if i > 0:
-            done_bytes += max(0, int(to_download[i - 1]["size"]))
+    for f in to_download:
         if _sync_abort:
             aborted = True
             break
@@ -1182,127 +1337,14 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False, stable_fi
         fsize = int(f["size"])
         if stable_files is not None and await _active_recording_async():
             break
-        _report(i + 1, 0)
-
-        cl = _device_state.get("client")
-        file_data: Optional[bytearray] = _device_state.get("file_data")
-        file_done: Optional[asyncio.Event] = _device_state.get("file_done")
-        file_meta: Optional[Dict[str, Any]] = _device_state.get("file_meta")
-        cipher = _device_state.get("cipher")
-        skeys = _device_state.get("session_keys")
-        if not (cl and file_data is not None and file_done is not None and file_meta is not None and cipher and skeys):
+        if not _device_state.get("connected") or not _device_state.get("client"):
             break
-
-        file_data.clear()
-        file_done.clear()
-        file_meta.clear()
-        file_meta["sid"] = sid
-
-        _k, nonce, aad = skeys
-        _device_state["seq"] += 1
-        sync_cmd = bytes([1, 28, 0]) + struct.pack("<I", sid) + struct.pack("<I", 0) + struct.pack("<I", fsize)
-        ct = cipher.encrypt(nonce, struct.pack("<I", _device_state["seq"]) + sync_cmd, aad)
-        try:
-            await cl.write_gatt_char(W, ct, response=False)
-        except Exception:
-            _reset_state()
-            break
-
-        interrupted: Optional[str] = None
-        last_len = 0
-        last_ts = time.time()
-        req_ts = last_ts
-
-        while not file_done.is_set():
-            if _sync_abort:
-                interrupted = "aborted"
-                break
-            try:
-                await asyncio.wait_for(file_done.wait(), timeout=_RECV_POLL_S)
-            except TimeoutError:
-                now = time.time()
-                if not _device_state.get("connected") or _device_state.get("file_data") is not file_data:
-                    interrupted = "disconnected"
-                    break
-                st_code = file_meta.get("start_status")
-                if st_code not in (None, 0) and len(file_data) == 0 and (now - req_ts) >= _REFUSED_GRACE_S:
-                    interrupted = f"device_refused_status_{st_code}"
-                    break
-                cur_len = len(file_data)
-                if cur_len > last_len:
-                    last_len = cur_len
-                    last_ts = now
-                    _report(i + 1, min(cur_len, max(0, fsize)))
-                elif (now - last_ts) > _STALL_TIMEOUT_S:
-                    interrupted = "stalled_60s"
-                    break
-
-        if interrupted is None and file_meta.get("gap"):
-            interrupted = f"data_gap_{file_meta['gap']}"
-        if interrupted is None and file_meta.get("end") and not file_meta.get("tail"):
-            for _ in range(int(_TAIL_WAIT_S / 0.1)):
-                if file_meta.get("tail") or not _device_state.get("connected"):
-                    break
-                await asyncio.sleep(0.1)
-
-        raw_bytes = bytes(file_data)
-        meta_snap = dict(file_meta)
-        file_meta["sid"] = None
-
-        if interrupted is not None and interrupted != "disconnected" and _device_state.get("connected"):
-            try:
-                await _send_cmd_async(bytes([1, 30, 0]), timeout=2.0)
-            except Exception:
-                pass
-
-        part_p = get_staging_dir() / f"{sid}_partial.bin"
-        confirmed_160 = interrupted is None and _confirmed_end_160(sid, fsize, raw_bytes, meta_snap, part_p)
-        is_clean_end = (
-            interrupted is None
-            and not meta_snap.get("gap")
-            and (meta_snap.get("end") or meta_snap.get("tail"))
-            and (confirmed_160 or not (meta_snap.get("end") and meta_snap.get("end_error")))
-        )
-        if stable_files is not None and len(raw_bytes) != fsize:
-            is_clean_end = False
-        if not is_clean_end:
-            if raw_bytes and (not part_p.exists() or part_p.stat().st_size <= len(raw_bytes)):
-                part_p.write_bytes(raw_bytes)
-                part_p.chmod(0o600)
-            results.append(
-                {
-                    "session_id": sid,
-                    "status": "partial",
-                    "received": len(raw_bytes),
-                    "expected": fsize,
-                    "reason": interrupted or "incomplete_transfer",
-                    "flags": {k: meta_snap[k] for k in ("sid_filter","offset_check","offset_samples",
-                              "end", "end_error", "tail", "start_status", "gap", "duplicates", "stray",
-                              "end_sid", "tail_sid", "start_sid", "end_packet_size")
-                              if k in meta_snap},
-                }
-            )
-            if interrupted == "aborted" or not _device_state.get("connected"):
-                aborted = interrupted == "aborted"
-                break
-            continue
-
-        exact_size = len(raw_bytes) == fsize
-        entry = finalize_verified_recording(
-            sid=sid,
-            raw_encrypted=raw_bytes,
-            app_rsa_keys=app_rsa_keys,
-            transfer_mode="ble",
-            serial_tail_str=sn_tail,
-            keep_encrypted=not exact_size,
-            expected_duration=(fsize - 512) / 4000 if confirmed_160 else None,
-        )
-        if confirmed_160:
-            entry["verified_repeat"] = True
-        if not exact_size and entry.get("status") == "new":
-            entry["size_mismatch"] = {"received": len(raw_bytes), "expected": fsize}
+        entry = await _receive_checked_ble(sid, fsize, meter, app_rsa_keys, sn_tail)
         results.append(entry)
-        if entry.get("status") == "new" and exact_size and not confirmed_160:
+        if entry.get("reason") == "aborted" or _sync_abort:
+            aborted = True
+            break
+        if entry["status"] == "new" and entry.get("end_code") == 0 and entry["attempts"] == 1:
             verified_exact_sids.append(sid)
 
     deleted_from_device: List[int] = []
@@ -1320,6 +1362,8 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False, stable_fi
         "aborted": aborted,
         "downloaded_count": new_cnt,
         "files": results,
+        "deferred": deferred,
+        "requested": {int(f["session_id"]): int(f["size"]) for f in to_download},
         "deleted_from_device": deleted_from_device,
     }
 
@@ -1463,30 +1507,27 @@ def abort_ble_sync() -> Dict[str, Any]:
     return {"ok": True, "aborted": True}
 
 
-def sync_notepin_ble(auto_delete_from_device: bool = False, timeout: float = 1800.0,
-                     stable_files: Optional[Dict[int, int]] = None) -> Dict[str, Any]:
+def sync_notepin_ble(auto_delete_from_device: bool = False,
+                     stable_files: Optional[Dict[int, int]] = None, max_bytes: int = 0) -> Dict[str, Any]:
     global _sync_abort
     if not _sync_lock.acquire(blocking=False):
         return {"ok": False, "busy": True, "error": "已有 NotePin S 同步任务正在运行"}
     _sync_abort = False
-    coro = _sync_ble_files_async(auto_delete_from_device=auto_delete_from_device, stable_files=stable_files)
+    _sync_progress.update(active=True, mode="ble", files=[], speed=0, verified=0, percent=0,
+                          file_index=0, file_count=0, finished_at=0, message="正在连接胶囊",
+                          bytes_done=0, bytes_total=0)
+    coro = _sync_ble_files_async(auto_delete_from_device, stable_files, max_bytes)
     try:
         with _keep_mac_awake():
-            return _run_async(coro, timeout=timeout)
+            return _run_async(coro, timeout=None)
     except BaseException:
         if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
             coro.close()
         raise
     finally:
-        _sync_progress.update(
-            {
-                "active": False,
-                "message": "",
-                "percent": 0,
-                "file_index": 0,
-                "file_count": 0,
-                "bytes_done": 0,
-                "bytes_total": 0,
-            }
-        )
-        _sync_lock.release()
+        _sync_progress.update(active=False, speed=0, stalled=0, finished_at=int(time.time()))
+        try:
+            if _sync_progress.get("files"):
+                publish_snapshot(get_staging_dir(), _sync_progress)
+        finally:
+            _sync_lock.release()

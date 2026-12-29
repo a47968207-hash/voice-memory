@@ -38,6 +38,16 @@
         <button class="btn primary" id="btnRunBatch"><i data-icon="wave"></i>转写新录音</button>
       </div>
     </header>
+    <section id="transferPanel" class="hidden" aria-label="胶囊传输进度">
+      <div class="transferSummary">
+        <button id="transferExpand" aria-expanded="false" aria-controls="transferRows" title="查看每份录音的传输进度">
+          <strong id="transferTitle"></strong><b id="transferPercent"></b><span id="transferDetail"></span>
+        </button>
+        <button class="btn" id="switchWifi">Wi-Fi 快传</button>
+      </div>
+      <div id="transferTrack" class="transferMeter" role="progressbar" aria-label="本轮接收进度" aria-valuemin="0" aria-valuemax="100"><i id="transferFill"></i></div>
+      <div id="transferRows"></div>
+    </section>
     <div class="hidden" id="jobBanner"><span id="jobMessage"></span><div id="jobBarFill"></div></div>
     <div class="attention hidden" id="cleanupNotice" role="alert">上次删除尚未完成，部分文件仍可能保留。<button class="btn text" id="recoverDelete">重试恢复或清理</button></div>
     <section class="tab-panel active split" id="panel-overview">
@@ -139,6 +149,12 @@
             </div>
             <details id="powerOptions">
               <summary>蓝牙与节能设置</summary>
+              <label class="switch">蓝牙单份上限<select data-pref="ble_max_mb" data-number>
+                <option value="5">5 MB</option><option value="10" selected>10 MB</option>
+                <option value="20">20 MB</option><option value="50">50 MB</option>
+                <option value="100">100 MB</option><option value="0">不限大小</option>
+              </select></label>
+              <p>超过上限的录音保留在胶囊，点击顶部的 Wi-Fi 批量快传后确认接收。Apple 本地录音不受限制。</p>
               <label class="switch">仅定时模式下，完成后断开蓝牙<input class="toggle" type="checkbox" data-pref="disconnect"></label>
               <label class="switch">记录电量变化<input class="toggle" type="checkbox" data-pref="history"></label>
               <label class="switch">登录 Mac 时在后台启动<input type="checkbox" id="login" class="toggle"></label>

@@ -13,6 +13,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="自动接收 NotePin S 录音并在 Mac 上转写，按 Ctrl+C 结束。")
     parser.add_argument("--migrate-open-pin", action="store_true",
                         help="仅迁移本机 Open Pin 已有的配对信息，随后退出")
+    parser.add_argument("--ble-max-mb", type=int, help="本次蓝牙接收的单份上限，0 表示不限大小")
+    parser.add_argument("--wifi-once", action="store_true", help="确认后临时连接胶囊热点，接收未同步的录音并转写一次")
     args = parser.parse_args(argv)
     root = Path(os.environ.get("VOICE_MEMORY_HOME") or Path(__file__).resolve().parents[1]).expanduser()
     config = root / "config/settings.json"
@@ -37,6 +39,16 @@ def main(argv=None):
         return 0
 
     class Receiver(autosync.AutoSync):
+        last_wifi = None
+
+        def select_ble(self, current):
+            selected = super().select_ble(current)
+            pending = len(current) - len(selected)
+            if pending and pending != self.last_wifi:
+                print(f"{pending} 份录音保留在胶囊。停止接收后可使用 --wifi-once 批量快传。", flush=True)
+            self.last_wifi = pending
+            return selected
+
         def update(self, phase, message):
             if (phase, message) != (self.phase, self.message):
                 print(message, flush=True)
@@ -56,6 +68,36 @@ def main(argv=None):
         receiver = Receiver(root, lambda: False)
         # 只在当前进程接收录音，不改写桌面控制台的开关。
         receiver.enabled = True
+        limit = args.ble_max_mb
+        if limit is None and receiver.config.is_file():
+            limit = json.loads(receiver.config.read_text()).get("ble_max_mb")
+        if limit is not None:
+            if type(limit) is not int or limit not in autosync.power.OPTIONS["ble_max_mb"]:
+                parser.error("蓝牙单份上限可设为 5、10、20、50、100 MB，或 0 表示不限大小")
+            receiver.options["ble_max_mb"] = limit
+
+        if args.wifi_once:
+            from notepin import wifi_transfer
+            try:
+                import websockets.asyncio.server  # noqa: F401
+            except ImportError:
+                parser.error("请先运行 .venv/bin/python -m pip install -r requirements-console.txt 安装快传依赖")
+            try:
+                if input("Mac 将暂时连接胶囊热点，可能需要手动恢复网络。输入 yes 开始快传，直接回车取消。").strip() != "yes":
+                    return 0
+                name = input("输入当前已保存的 Wi-Fi 名称，或按回车自动识别。")
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            result = wifi_transfer.sync_notepin_wifi_manual(
+                on_progress=lambda message, percent: print(f"{percent}% {message}", flush=True), return_ssid=name)
+            receiver.track_transfer(result.get("requested", {}), result)
+            receiver.reconcile_transfer()
+            processed = not receiver.pending() or receiver.process_local()
+            if not result.get("ok"):
+                print(result.get("error") or "快传未完成，请检查网络后重试", file=sys.stderr)
+            if not processed:
+                print("录音已接收，请检查本机转写状态", file=sys.stderr)
+            return 0 if result.get("ok") and processed else 1
 
         def stop(signum, frame):
             receiver.closing = True

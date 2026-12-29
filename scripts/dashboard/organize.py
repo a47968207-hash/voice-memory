@@ -55,26 +55,41 @@ def ask(content, model):
     args = [cli, "--no-server", "--disable-slash-commands", "--settings",
             '{"toolPermission":"strict","allowNonWorkspaceAccess":false}',
             "--input-format", "stream-json", "--output-format", "stream-json",
-            "--print-timeout", "240s", "--json-schema", json.dumps(SCHEMA)]
+            "--print-timeout", "720s", "--json-schema", json.dumps(SCHEMA)]
     if model:
         args.extend(["--model", model])
     message = {"event": "user", "message": {"content": PROMPT + json.dumps(content, ensure_ascii=False)}}
     proc = subprocess.run(args, cwd=directory, input=json.dumps(message, ensure_ascii=False) + "\n",
-                          text=True, capture_output=True, timeout=270)
+                          text=True, capture_output=True, timeout=750)
     result = None
     for line in proc.stdout.splitlines():
         if not line.startswith("{"):
             continue
         event = json.loads(line)
         if event.get("event") == "result":
-            result = event["result"]
-    if proc.returncode or not result or result.get("status") != "SUCCESS":
+            result = event.get("result")
+    if proc.returncode or not isinstance(result, dict) or result.get("status") != "SUCCESS":
         raise RuntimeError("Antigravity 暂不可用")
-    obj = result["structured_output"]
-    if obj["category"] not in library.CATEGORIES or not isinstance(obj["insights"], list):
-        raise ValueError("检查分类或经验格式")
-    return {"category": obj["category"], "title": _check_text(obj["title"], 100),
-            "summary": _check_text(obj["summary"], 2400), "insights": obj["insights"][:3]}
+    return _parse_result(result)
+
+
+def _parse_result(result):
+    # 有些版本只返回 response。仅接受完整的 JSON，原话仍须在逐字稿中逐条核对。
+    for obj in (result.get("structured_output"), result.get("response")):
+        if isinstance(obj, str):
+            try:
+                obj = json.loads(obj)
+            except ValueError:
+                continue
+        if (not isinstance(obj, dict) or obj.get("category") not in library.CATEGORIES
+                or not isinstance(obj.get("insights"), list)):
+            continue
+        try:
+            return {"category": obj["category"], "title": _check_text(obj.get("title"), 100),
+                    "summary": _check_text(obj.get("summary"), 2400), "insights": obj["insights"][:3]}
+        except ValueError:
+            continue
+    raise ValueError("整理结果不完整，请重试")
 
 
 def split_dialogue(turns):

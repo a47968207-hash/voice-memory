@@ -122,7 +122,7 @@ def _copies(root, raw, uid, state):
             raise ValueError("胶囊副本与原音内容不同，已取消删除")
         for suffix in (".ogg", ".metadata.json", ".complete.json"):
             files.append(_checked(device, device / "recordings" / f"{sid}{suffix}"))
-        for suffix in ("_encrypted.bin", "_partial.bin", ".ogg.tmp"):
+        for suffix in ("_encrypted.bin", "_partial.bin", "_partial.tmp", ".resume", ".ogg.tmp"):
             files.append(_checked(device, device / "staging" / f"{sid}{suffix}"))
         for suffix in ("_decrypt_failed.bin", "_corrupt.ogg", "_corrupt_encrypted.bin"):
             files.append(_checked(device, device / "quarantine" / f"{sid}{suffix}"))

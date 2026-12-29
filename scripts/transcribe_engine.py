@@ -192,6 +192,41 @@ def write_wav_16k(out_path: Path, samples: np.ndarray) -> None:
         wf.writeframes(pcm16.tobytes())
 
 
+def _speech_intervals(start: float, end: float, segments) -> List[Tuple[float, float]]:
+    """Use speaker changes as boundaries while retaining the entire detected speech interval."""
+    # 说话人分离可能漏掉开头、结尾或中间的语音。较长的遗漏区间单独识别说话人。
+    anchors = []
+    for segment in segments:
+        a, b = max(start, start + segment.start), min(end, start + segment.end)
+        if a >= b:
+            continue
+        if anchors and anchors[-1][2] == segment.speaker and a - anchors[-1][1] <= 1.2:
+            anchors[-1] = (anchors[-1][0], max(b, anchors[-1][1]), segment.speaker)
+        else:
+            anchors.append((a, b, segment.speaker))
+
+    cuts = [start]
+    covered = start
+    for a, b, _ in anchors:
+        if b <= covered:
+            continue
+        if a - covered >= 0.45:
+            cuts.extend((covered, a))
+        elif covered > start:
+            cuts.append((covered + a) / 2)
+        covered = b
+    cuts.append(covered)
+    if covered == start:
+        return []
+    # 过短的区间并入相邻区间，保留所有语音，不重复转写交叠部分。
+    edges = [start]
+    for cut in cuts[1:]:
+        if cut - edges[-1] >= 0.45 and end - cut >= 0.45:
+            edges.append(cut)
+    edges.append(end)
+    return list(zip(edges, edges[1:]))
+
+
 class LocalVoiceEngine:
     def __init__(self, settings: Dict[str, Any]) -> None:
         self.settings = settings
@@ -394,22 +429,12 @@ class LocalVoiceEngine:
             sub_wav = waveform[int(s_sec * SAMPLE_RATE) : int(e_sec * SAMPLE_RATE)]
             segs = self._pyannote_diarizer.process(sub_wav).sort_by_start_time()
             if len(segs) >= 2:
-                # 合并同一局部 speaker 的相邻微片段，仅在换人处切开！
-                merged_local: List[Tuple[float, float, int]] = []
-                for r in segs:
-                    a, b, sp = s_sec + r.start, s_sec + r.end, r.speaker
-                    if merged_local and merged_local[-1][2] == sp and (a - merged_local[-1][1]) <= 1.2:
-                        merged_local[-1] = (merged_local[-1][0], b, sp)
-                    else:
-                        merged_local.append((a, b, sp))
-                out_p: List[Tuple[float, float, Optional[np.ndarray]]] = []
-                for a, b, _ in merged_local:
-                    if b - a < 0.45:
-                        continue
-                    seg_audio = waveform[int(a * SAMPLE_RATE) : int(b * SAMPLE_RATE)]
-                    out_p.append((a, b, self.compute_embedding(seg_audio)))
-                if out_p:
-                    return out_p
+                intervals = _speech_intervals(s_sec, e_sec, segs)
+                if intervals:
+                    return [
+                        (a, b, self.compute_embedding(waveform[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]))
+                        for a, b in intervals
+                    ]
 
         win_sec = 3.5
         step_sec = 1.75
@@ -510,7 +535,7 @@ class LocalVoiceEngine:
                 if gap <= turn_gap and combined_dur <= max_turn and same_voice:
                     prev_dur = prev.duration
                     cur_dur = max(0.1, e - s)
-                    prev.end_sec = e
+                    prev.end_sec = max(prev.end_sec, e)
                     prev.max_self_sim = max(prev.max_self_sim, cur_self_sim)
                     prev.embedding = _l2(prev.embedding * prev_dur + emb * cur_dur)
                 else:
@@ -907,7 +932,7 @@ class LocalVoiceEngine:
                 and (t.start_sec - coalesced[-1].end_sec) <= 4.0
                 and (t.end_sec - coalesced[-1].start_sec) <= 45.0
             ):
-                coalesced[-1].end_sec = t.end_sec
+                coalesced[-1].end_sec = max(coalesced[-1].end_sec, t.end_sec)
             else:
                 coalesced.append(
                     SpeechTurn(

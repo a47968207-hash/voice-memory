@@ -65,6 +65,7 @@ from notepin import (  # noqa: E402
     set_notepin_find_my,
     sync_notepin_ble,
 )
+from notepin import wifi_transfer
 from notepin.wifi_transfer import sync_notepin_wifi_manual  # noqa: E402
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
@@ -566,6 +567,39 @@ def api_recordings_list() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _playback_ranges(meta, turns, audio_duration):
+    """每个区间使用原音的绝对秒数。旧会话仅保留了开始时间的整数部分。"""
+    start = max(0.0, float(meta.get("raw_offset_start_sec") or 0))
+    end = float(meta.get("raw_offset_end_sec") or audio_duration or 0)
+    if audio_duration > 0:
+        end = min(end, audio_duration)
+    ranges = meta.get("turn_audio_ranges")
+    offsets = [turn["offset_sec"] for turn in turns]
+    try:
+        exact = (isinstance(ranges, list) and len(ranges) == len(turns) and
+                 all(0 <= a < b <= end + 0.05 and offsets[i] <= a <= offsets[i] + 1
+                     and (not i or a >= ranges[i-1][0]) for i, (a, b) in enumerate(ranges)))
+    except (TypeError, ValueError):
+        exact = False
+    clips = []
+    for i, offset in enumerate(offsets):
+        if exact:
+            left, right = ranges[i]
+            if i + 1 < len(turns) and ranges[i+1][0] > left:
+                right = min(right, ranges[i+1][0])
+        else:
+            # 同一秒内的交接只能定位到这一秒。每段转写最长 45 秒，预留取整误差。
+            left, right = offset, offset + 46
+            if i + 1 < len(turns):
+                right = min(right, max(offset + 1, offsets[i+1]))
+        left, right = max(start, left), min(end, right)
+        # 旧版原生播放器把不足 0.1 秒的时长当作连续播放。
+        if 0 < right - left < 0.12:
+            left = max(start, right - 0.12)
+        clips.append([round(left, 3), round(right, 3)] if right - left > 0.105 else None)
+    return clips
+
+
 def api_episodes_get(episode_filename: str) -> Dict[str, Any]:
     epf = _validate_episode_path(episode_filename)
     meta, body = run_batch._parse_frontmatter(epf)
@@ -618,6 +652,7 @@ def api_episodes_get(episode_filename: str) -> Dict[str, Any]:
         "raw_offset_end_sec": float(meta.get("raw_offset_end_sec") or 0.0),
         "meeting_rel": meeting_rel,
         "meeting_preview": meeting_md_text[:2000],
+        "playback_ranges": _playback_ranges(meta, turns, audio_dur) if raw_exists else [],
         "turns": turns,
     }
 
@@ -1853,61 +1888,95 @@ _organizer = organize.Organizer(VAULT_ROOT, _parse_dialogue_turns, _backup_confi
 _cached_device = {}
 
 
+def _live_transfer():
+    # Device identity is cached, but byte counts must be read from the running receiver.
+    with _jobs_lock:
+        wifi = next((dict(job) for job in reversed(_jobs.values())
+                     if job["kind"] == "notepin_wifi_sync"), None)
+    ble = get_sync_progress()
+    if wifi and wifi["status"] == "running" and not wifi.get("received"):
+        return {**wifi.get("transfer", {}), "mode": "wifi_manual", "active": True,
+                "message": wifi["message"], "percent": wifi["percent"]}
+    last = (wifi or {}).get("transfer") or {}
+    if last and not ble.get("active") and last.get("updated_at", 0) >= ble.get("finished_at", 0):
+        return {**last, "active": False, "speed": 0, "finished_at": last["updated_at"]}
+    return ble
+
+
 def _ui_device(refresh=False):
     if refresh or not _cached_device:
         _cached_device.update(get_driver_status(live_probe=False))
-    return {**_cached_device, **autosync.driver.connection_status()}
+    return {**_cached_device, **autosync.driver.connection_status(), "sync_progress": _live_transfer()}
 
 
-def api_device_sync_start(mode: str = "ble") -> Dict[str, Any]:
-    if _auto.in_batch or _auto.phase == "receiving" or _busy():
-        raise RuntimeError("已有任务正在处理，请稍后再试")
+def _manual_result(res):
+    process = _auto.enabled or res.get("mode") == "wifi_manual"
+    _auto.track_transfer(res.get("requested", {}), res, process=process)
+    if process:
+        _auto.reconcile_transfer()
+        if _auto.pending() and not _auto.process_local():
+            raise RuntimeError("已接收录音，请检查转写和同步状态")
+    else:
+        with run_batch._batch_lock(wait_seconds=30):
+            res["inbox_import"] = sync_openpin.sync_new_openpin_recordings(settings=_load_settings(), verified_only=True)
+
+
+_start_guard = threading.Lock()
+
+
+def api_device_sync_start(mode: str = "ble", return_ssid: str = "") -> Dict[str, Any]:
     if mode not in ("ble", "wifi_manual"):
         raise ValueError("同步模式仅支持 ble 或 wifi_manual")
-    kind = "notepin_ble_sync" if mode == "ble" else "notepin_wifi_sync"
-    jid = _register_job(
-        kind,
-        "正在通过低功耗蓝牙连接并拉取 NotePin S 录音…" if mode == "ble" else "正在启动 NotePin S 手动热点快传…",
-    )
-    settings = _load_settings()
-    auto_del = bool((settings.get("notepin_driver") or {}).get("auto_delete_from_device", False))
+    wifi = mode == "wifi_manual"
+    if wifi:
+        # Refuse an unknown return network before touching the active Bluetooth transfer.
+        _, _, return_ssid = wifi_transfer.return_network(return_ssid)
+    with _start_guard:
+        live = _live_transfer()
+        switching = wifi and live.get("active") and live.get("mode") == "ble"
+        if _auto.in_batch or _auto.phone_until or (not switching and (
+                _auto.phase == "receiving" or _auto.scheduled or _busy() or live.get("active"))):
+            raise RuntimeError("已有任务正在处理，请稍后再试")
+        kind = "notepin_wifi_sync" if wifi else "notepin_ble_sync"
+        message = "正在准备 Wi-Fi 快传" if wifi else "正在连接胶囊"
+        jid = _register_job(kind, "正在保存蓝牙进度" if switching else message)
+        if switching:
+            abort_ble_sync()
 
     def _worker():
         try:
-            if mode == "ble":
-                res = sync_notepin_ble(auto_delete_from_device=auto_del)
-            else:
-                res = sync_notepin_wifi_manual(
-                    on_progress=lambda msg, pct: _update_job(jid, message=msg, percent=pct)
-                )
-            if not res.get("ok"):
-                _update_job(
-                    jid,
-                    status="failed",
-                    error=res.get("error") or "同步未完成",
-                    result=res,
-                    finished_at=_now_iso(),
-                )
-                return
-            # Immediately clone newly downloaded recordings into inbox/ via APFS CoW
-            if _auto.enabled:
-                if _auto.pending() and not _auto.transcribe():
-                    raise RuntimeError("已接收录音，请检查转写和同步状态")
-                _auto.update("idle", "已连接")
-            else:
-                with run_batch._batch_lock(wait_seconds=30):
-                    res["inbox_import"] = sync_openpin.sync_new_openpin_recordings(settings=_load_settings())
-            dl_cnt = int(res.get("downloaded_count") or 0)
-            _update_job(
-                jid,
-                status="done",
-                percent=100,
-                message=f"胶囊同步完成：新增下载 {dl_cnt} 条录音",
-                result=res,
-                finished_at=_now_iso(),
-            )
+            with _auto.radio:
+                if wifi:
+                    res = sync_notepin_wifi_manual(
+                        on_progress=lambda msg, pct: _update_job(jid, message=msg, percent=pct),
+                        on_bytes=lambda info: _update_job(jid, transfer=info), return_ssid=return_ssid)
+                else:
+                    settings = _load_settings()
+                    auto_del = bool((settings.get("notepin_driver") or {}).get("auto_delete_from_device", False))
+                    res = sync_notepin_ble(auto_delete_from_device=auto_del, max_bytes=_auto.ble_limit)
+                if res.get("aborted") and _live_transfer().get("mode") == "wifi_manual":
+                    _auto.reconcile_transfer()
+                    _update_job(jid, status="done", message="已保存蓝牙进度", finished_at=_now_iso())
+                    return
+                if res.get("downloaded_count") or _auto.pending():
+                    _update_job(jid, message="正在处理已校验的录音", received=True)
+                _manual_result(res)
+                complete = {str(f["session_id"]) for f in res.get("files", []) if f.get("status") in ("new", "exists")}
+                failed = (any(f.get("status") not in ("new", "exists") for f in res.get("files", []))
+                          or bool(set(map(str, res.get("requested", {}))) - complete))
+                if not res.get("ok") or res.get("aborted") or failed:
+                    raise RuntimeError(res.get("error") or "有录音未通过校验，已保留进度，请继续同步")
+                count = int(res.get("downloaded_count") or 0)
+                message = f"已接收并校验 {count} 份新录音" if count else "没有新的录音需要接收"
+                if res.get("deferred"):
+                    message = (message + " · " if count else "") + f"{len(res['deferred'])} 份待 Wi-Fi 快传"
+                _update_job(jid, status="done", percent=100, message=message,
+                            result=res, finished_at=_now_iso())
         except Exception as exc:
             _update_job(jid, status="failed", error=str(exc), finished_at=_now_iso())
+        finally:
+            _auto.next_list = 0
+            _auto.wake.set()
 
     threading.Thread(target=_worker, name=f"job-{jid}", daemon=True).start()
     return {"ok": True, "job_id": jid, "mode": mode}
@@ -2138,8 +2207,15 @@ def _dispatch(method, p):
         return _auto.for_phone(p.get("pause"))
     if _auto.phone_until and method in {"device.connect", "device.scan", "device.files", "device.setFindMy", "device.syncStart"}:
         raise RuntimeError("已暂停连接，点击恢复 Mac 接收后再操作")
+    if method == "device.transfer":
+        return _live_transfer()
+    if method == "device.wifiCheck":
+        iface = wifi_transfer._detect_wifi_interface()
+        return {"ask_network": bool(wifi_transfer._get_wifi_ip(iface) and not wifi_transfer._get_current_ssid(iface))}
+    if method == "device.syncStart":
+        return api_device_sync_start(mode=str(p.get("mode") or "ble"), return_ssid=str(p.get("return_ssid") or ""))
     if method in {"device.connect", "device.disconnect", "device.files", "device.setFindMy",
-                  "device.syncStart", "device.scan"} and (_auto.scheduled or _auto.phase == "receiving"):
+                  "device.scan"} and (_auto.scheduled or _auto.phase == "receiving" or _busy()):
         raise RuntimeError("正在同步录音，请在完成后操作设备")
     if method == "device.status":
         return get_driver_status(live_probe=bool(p.get("live_probe", False)))
@@ -2205,8 +2281,6 @@ def _dispatch(method, p):
         return import_pairing_file(Path(str(p.get("path") or "")))
     if method == "device.exportPairingFile":
         return export_pairing_file(Path(str(p.get("path") or "")))
-    if method == "device.syncStart":
-        return api_device_sync_start(mode=str(p.get("mode") or "ble"))
     if method == "device.syncAbort":
         return abort_ble_sync()
     if method == "batch.start":

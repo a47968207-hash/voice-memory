@@ -432,18 +432,20 @@ class EndPacketTests(unittest.TestCase):
         self.flags = dict(end_error=160, end=True, tail=True, start_status=0,
                           sid_filter=True, offset_check=True, end_sid=42, tail_sid=42, start_sid=42)
 
-    def test_matching_repeat_required(self):
-        check = driver._confirmed_end_160
-        self.assertFalse(check(42, len(self.raw), self.raw, self.flags, self.prev))
-        self.prev.write_bytes(self.raw)
-        self.assertTrue(check(42, len(self.raw), self.raw, self.flags, self.prev))
-        self.assertFalse(check(42, len(self.raw), self.raw[:-1]+b"y", self.flags, self.prev))
-        self.assertFalse(check(42, len(self.raw)+80, self.raw, self.flags, self.prev))
+    def test_160_requires_consistent_file_and_session_before_local_verification(self):
+        size = len(self.raw)
+        check = driver._ble_integrity_error
+        self.assertIsNone(check(42, size, size, self.flags))
+        self.assertIsNone(check(42, size, size, dict(self.flags, end_error=0)))
+        self.assertIsNone(check(42, size, size, dict(self.flags, start=4096)))
+        self.assertIsNotNone(check(42, size + 80, size, self.flags))
+        self.assertIsNotNone(check(42, size - 1, size - 1, self.flags))
         for field, value in (("end_error", 5), ("end_sid", 41), ("tail_sid", 41),
-                             ("start_sid", 41), ("tail", False), ("gap", (2,1)),
+                             ("start_sid", 41), ("tail", False), ("gap", (2, 1)),
+                             ("end", False), ("invalid", "invalid_length"), ("sid_filter", False),
                              ("offset_check", False), ("start_status", 1), ("stray", 2)):
             with self.subTest(field=field):
-                self.assertFalse(check(42, len(self.raw), self.raw, {**self.flags, field: value}, self.prev))
+                self.assertIsNotNone(check(42, size, size, {**self.flags, field: value}))
 
     def test_wrong_audio_duration_is_quarantined(self):
         root = self.prev.parent
@@ -453,12 +455,51 @@ class EndPacketTests(unittest.TestCase):
         with patch.object(driver, "get_staging_dir", return_value=folders[0]), \
              patch.object(driver, "get_recordings_dir", return_value=folders[1]), \
              patch.object(driver, "get_quarantine_dir", return_value=folders[2]), \
-             patch.object(driver, "decrypt_ble_file", return_value=b"x"*160), \
+             patch.object(driver, "decrypt_ble_file", return_value=self.raw[512:]), \
              patch.object(driver, "verify_decoded_ogg", return_value=(True, 7, "")):
             res = driver.finalize_verified_recording(42, self.raw, [], "ble", "", expected_duration=14.64)
         self.assertEqual(res["status"], "quarantined_corrupt")
         self.assertEqual(list(folders[1].iterdir()), [])
 
+
+
+class PlaybackTests(unittest.TestCase):
+    def test_new_transcript_keeps_exact_intervals_after_merging_sentences(self):
+        import datetime as dt
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp, patch.object(run_batch, "_load_voiceprints_db", return_value={}):
+            root = Path(temp)
+            (root / "episodes").mkdir()
+            def turn(speaker, a, b):
+                return SimpleNamespace(speaker_label=speaker, start_sec=a, end_sec=b, text="发言")
+
+            t = dt.datetime(2026, 1, 2, 12)
+            ep = run_batch.EpisodeResult(index=1, raw_start_sec=7.12, raw_end_sec=20.35,
+                                        wall_start=t + dt.timedelta(seconds=7.12),
+                                        wall_end=t + dt.timedelta(seconds=20.35), speech_seconds=5,
+                                        turns=[turn("甲", 7.12, 7.9), turn("甲", 8.02, 10.55), turn("乙", 13, 20.35)])
+            with patch.object(run_batch, "VAULT_ROOT", root):
+                path = run_batch._write_episode_markdown(ep, t, "test", root / "sample.ogg", "test001", {},
+                                                        precomputed_tier=("tier_1_decision", False, False))
+            meta, body = run_batch._parse_frontmatter(path)
+            self.assertEqual(meta["turn_audio_ranges"], [[7.12, 10.55], [13, 20.35]])
+            self.assertEqual(api._playback_ranges(meta, api._parse_dialogue_turns(body), 25), meta["turn_audio_ranges"])
+
+
+    def test_precise_clips_keep_the_two_turns_in_the_same_second_separate(self):
+        turns = [{"offset_sec": n} for n in (7, 7, 22)]
+        meta = {"raw_offset_start_sec": 7.12, "raw_offset_end_sec": 30,
+                "turn_audio_ranges": [[7.12, 7.55], [7.69, 9.1], [22.1, 30.0]]}
+        self.assertEqual(api._playback_ranges(meta, turns, 30), meta["turn_audio_ranges"])
+        self.assertEqual(api._playback_ranges(meta, turns, 29.99)[-1], [22.1, 29.99])
+
+    def test_legacy_clips_bound_silence_duplicates_and_the_last_turn(self):
+        turns = [{"offset_sec": n} for n in (5, 5, 8, 212)]
+        meta = {"raw_offset_start_sec": 5.12, "raw_offset_end_sec": 219, "turn_audio_ranges": [None]*4}
+        self.assertEqual(api._playback_ranges(meta, turns, 218),
+                         [[5.12, 6], [5.12, 8], [8, 54], [212, 218]])
+        self.assertIsNone(api._playback_ranges({}, [{"offset_sec": 1}], 1)[0])
+        self.assertIsNone(api._playback_ranges({}, [{"offset_sec": 0}], 0.04)[0])
 
 
 class AutoTests(unittest.TestCase):
@@ -491,6 +532,64 @@ class AutoTests(unittest.TestCase):
         with patch.object(autosync.threading, "Thread"):
             self.auto.start()
         self.assertGreater(self.auto.status()["change"], 7)
+
+    def test_ble_limit_includes_boundary_and_preserves_waiting_wifi_across_restart(self):
+        limit = 10 * 1024 * 1024
+        self.files(limit)
+        self.driver.list_notepin_files.return_value["files"].extend([
+            {"session_id": 9, "size": limit + 1}, {"session_id": 10, "size": 2 * limit, "excluded": True},
+            {"session_id": 11, "size": 2 * limit, "already_on_mac": True}])
+        self.auto.track_transfer({9: limit + 1}, {})
+        self.auto.check()
+        self.auto.check()
+        self.driver.sync_notepin_ble.assert_called_once_with(auto_delete_from_device=False, stable_files={8: limit})
+        restored = autosync.AutoSync(self.root, lambda: False)
+        self.assertEqual(restored.status()["wifi_pending"], [{"session_id": "9", "size": limit + 1}])
+        self.assertEqual(restored.status()["transfer_pending"], 0)
+        self.auto.transcribe.assert_called_once()
+
+    def test_wifi_only_does_not_block_apple_or_keep_schedule_open(self):
+        self.auto.configure(False)
+        self.files(50_149_632)
+        self.auto.request.write_text("{}")
+        self.auto.tick()
+        self.auto.transcribe.assert_called_once_with(all_sources=True)
+        self.driver.sync_notepin_ble.assert_not_called()
+        self.assertFalse(self.auto.request.exists())
+        self.assertIn("1 份待 Wi-Fi", self.auto.last_report)
+        self.assertEqual(self.auto.status()["wifi_pending"][0]["size"], 50_149_632)
+
+    def test_change_ble_limit_and_refresh_device_inventory(self):
+        self.files(17_305_312)
+        self.auto.check()
+        self.auto.check()
+        self.driver.sync_notepin_ble.assert_not_called()
+        self.auto.set_options({"ble_max_mb": 20})
+        self.auto.check()
+        self.auto.check()
+        self.driver.sync_notepin_ble.assert_called_once()
+        self.assertEqual(self.auto.status()["wifi_pending"], [])
+        self.assertEqual(self.auto.select_ble({7: 30_000_000}), {})
+        self.assertEqual(self.auto.select_ble({}), {})
+        self.assertEqual(self.auto.status()["wifi_pending"], [])
+        self.auto.set_options({"ble_max_mb": 0})
+        self.assertEqual(self.auto.select_ble({7: 30_000_000}), {7: 30_000_000})
+        with self.assertRaises(ValueError):
+            self.auto.set_options({"ble_max_mb": -1})
+
+    def test_wifi_only_clears_verified_files_and_never_schedules_large_ble_retry(self):
+        files = {1: 17_305_312, 2: 50_149_632}
+        self.assertFalse(self.auto.select_ble(files))
+        self.auto.track_transfer(files, {"mode": "wifi_manual", "files": [
+            {"session_id": 1, "status": "new"}, {"session_id": 2, "status": "partial"}]})
+        state = self.auto.status()
+        self.assertEqual(state["transfer_ready"], 1)
+        self.assertEqual(state["transfer_pending"], 0)
+        self.assertEqual(state["wifi_pending"], [{"session_id": "2", "size": files[2]}])
+        self.auto.track_transfer({2: files[2]}, {"mode": "wifi_manual", "files": [
+            {"session_id": 2, "status": "new"}]})
+        self.assertEqual(self.auto.status()["wifi_pending"], [])
+        self.assertEqual(self.auto.status()["transfer_ready"], 2)
 
     def test_recording_then_stop_waits_for_stable_file(self):
         self.driver.active_recording.return_value = 8
@@ -555,28 +654,33 @@ class AutoTests(unittest.TestCase):
                 scheduler.validated(values)
 
 
-    def test_end_160_retries_then_transcribes_once(self):
-        self.driver.sync_notepin_ble.side_effect = [
-            {"ok": True, "files":[{"session_id":8,"status":"partial", "flags":{"end_error":160},
-                                    "expected":48000, "received":48000}]},
-            {"ok": True, "downloaded_count":1, "files":[{"session_id":8,"status":"new", "verified_repeat":True}]}]
-        self.auto.check()
-        self.assertEqual(self.auto.check(), 3)
-        self.auto.transcribe.assert_not_called()
+    def test_end_160_transcribes_after_local_verification(self):
+        entry = dict(session_id=8, status="new", verification="local", end_code=160,
+                     transfer_seconds=12.3, verification_seconds=0.25, attempts=1)
+        self.driver.sync_notepin_ble.return_value = dict(ok=True, downloaded_count=1, files=[entry])
         self.auto.check()
         self.auto.check()
+        self.driver.sync_notepin_ble.assert_called_once()
         self.auto.transcribe.assert_called_once_with()
-        self.assertTrue(json.loads((self.root/"config/last_transfer.json").read_text())["files"][0]["verified_repeat"])
+        self.assertEqual(json.loads((self.root/"config/last_transfer.json").read_text())["files"], [entry])
 
-    def test_repeated_failure_has_a_delay(self):
+    def test_failed_file_waits_without_blocking_a_new_recording(self):
         self.driver.sync_notepin_ble.return_value = {
             "ok": True, "files": [{"session_id": 8, "status": "partial", "flags": {"end_error": 160},
                                    "expected": 48000, "received": 48000}]}
         self.auto.check()
-        self.assertEqual(self.auto.check(), 3)
-        self.auto.check()
         self.assertEqual(self.auto.check(), 45)
+        self.assertGreater(self.auto.check(), 280)
+        self.driver.sync_notepin_ble.assert_called_once()
         self.auto.transcribe.assert_not_called()
+        self.driver.list_notepin_files.return_value["files"].append({"session_id": 9, "size": 81232})
+        self.driver.sync_notepin_ble.return_value = dict(ok=True, downloaded_count=1,
+                                                       files=[dict(session_id=9, status="new")])
+        self.auto.check()
+        self.auto.check()
+        self.driver.sync_notepin_ble.assert_called_with(auto_delete_from_device=False, stable_files={9: 81232})
+        self.auto.transcribe.assert_called_once_with()
+        self.assertEqual(self.auto.status()["transfer_waiting"], ["8"])
 
     def test_missing_device_file_keeps_schedule_open(self):
         self.auto.configure(False)
