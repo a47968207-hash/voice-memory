@@ -10,6 +10,7 @@ import ipaddress
 import os
 from pathlib import Path
 import struct
+from recording_integrity import enough_space
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -44,6 +45,7 @@ from .driver import (
     _release_process_ble_lock,
     _existing_local_ogg_paths,
     _find_target_device_async,
+    _fresh_ble_device,
     _keep_mac_awake,
     disconnect_notepin,
     finalize_verified_recording,
@@ -193,18 +195,26 @@ def _restore_original_wifi(iface, hotspot_ssid, original_ssid, restore_record):
         except (OSError, subprocess.SubprocessError):
             pass
 
+    def can_rejoin():
+        if not original_ssid or original_ssid == hotspot_ssid:
+            return False
+        current = _get_current_ssid(iface)
+        if current:
+            return current == hotspot_ssid
+        ip = _get_wifi_ip(iface)
+        # 已离开热点且取得其他地址时，保留用户或系统新选择的网络。
+        return not ip or ip == hotspot_ip or ip.startswith("169.254.")
+
     if record.get("preferred") is False and _preferred(iface, hotspot_ssid) is True:
         command("-removepreferredwirelessnetwork", hotspot_ssid)
-    if (original_ssid and original_ssid != hotspot_ssid and not restored()
-            and _get_current_ssid(iface) in ("", hotspot_ssid)):
+    if not restored() and can_rejoin():
         command("-setairportnetwork", original_ssid)
     ok = False
     for attempt in range(28):
         if restored():
             ok = True
             break
-        if (attempt in (7, 17) and original_ssid and original_ssid != hotspot_ssid
-                and _get_current_ssid(iface) in ("", hotspot_ssid)):
+        if attempt in (7, 17) and can_rejoin():
             command("-setairportnetwork", original_ssid)
         if not original_ip and not original_ssid and _get_wifi_ip(iface) != hotspot_ip:
             ok = True
@@ -253,18 +263,53 @@ def _valid_peer(local, remote, current, original):
         return False
 
 
-def _verified_payload(sid, size, raw, keys, tail):
+def _verified_payload(sid, size, raw, keys, tail, serial=None):
     if not sid or size <= 0 or len(raw) != size:
         return {"session_id": sid, "status": "partial", "expected": size, "received": len(raw)}
     return finalize_verified_recording(
         sid=sid, raw_encrypted=raw, app_rsa_keys=keys,
         transfer_mode="wifi_manual",
-        serial_tail_str=tail, keep_encrypted=False)
+        serial_tail_str=tail, keep_encrypted=False, serial=serial,
+        expected_duration=(size - 512) / 4000)
+
+
+async def _connect_scanned(paired, emit):
+    """macOS 上直接使用本轮扫描返回的外设。仅在连接失败时重新发现同一设备。"""
+    from bleak import BleakClient
+
+    selected = None
+    for attempt in range(2):
+        if attempt:
+            emit("蓝牙连接未建立，正在重新查找胶囊", 6)
+            await asyncio.sleep(1)
+        scan = await _find_target_device_async()
+        if not scan.get("found"):
+            continue
+        sn = scan.get("serial_number") or (paired[0] if len(paired) == 1 else None)
+        if sn not in paired or (selected and sn != selected):
+            continue
+        selected = sn
+        target = _fresh_ble_device(scan["address"])
+        if target is None:
+            continue
+        emit("正在连接已找到的胶囊", 7)
+        client = BleakClient(target, timeout=15.0)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=20)
+            await asyncio.sleep(0.6)
+            if client.is_connected and client.services:
+                return client, sn
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(client.disconnect(), 5)
+        except Exception:
+            pass
+    return None, selected
 
 
 async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=None):
     import websockets.asyncio.server
-    from bleak import BleakClient
 
     def _emit(msg: str, pct: int) -> None:
         if on_progress:
@@ -313,18 +358,15 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
             return {"ok": False, "error": "尚未配对 NotePin S，请先迁移或导入配对凭据"}
 
         _emit("正在通过蓝牙唤醒 NotePin S 准备热点快传…", 5)
-        scan_res = await _find_target_device_async()
-        if not scan_res.get("found"):
-            return {"ok": False, "error": "未扫描到附近的 NotePin S，请靠近 Mac 后重试"}
-
-        sn = scan_res.get("serial_number") or paired_sns[0]
+        cl, sn = await _connect_scanned(paired_sns, _emit)
+        if not cl:
+            error = ("已找到胶囊，但蓝牙连接未建立。请退出手机上的 PLAUD 后重试"
+                     if sn else "未找到已配对的胶囊，请靠近 Mac 后重试")
+            return {"ok": False, "error": error + "。Mac 未切换网络"}
         cred = load_device_credentials(sn)
         if not cred:
-            return {"ok": False, "error": f"未找到设备尾号 {serial_tail(sn)} 的配对凭据"}
-
-        cl = BleakClient(scan_res["address"], timeout=25.0)
-        await cl.connect()
-        await asyncio.sleep(0.6)
+            return {"ok": False, "error": "未找到该胶囊的配对信息"}
+        _emit("正在确认配对与录音状态", 10)
 
         # BLE RSA + ChaCha20 handshake
         ack = asyncio.Event()
@@ -433,8 +475,11 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
         active_ws = [None]
         requested = {}
         failed = asyncio.Event()
+        peer_connected = False
+        listing_received = False
 
         async def ws_handler(websocket):
+            nonlocal peer_connected, listing_received
             local_ip = (getattr(websocket, "local_address", None) or ("",))[0]
             remote_ip = (getattr(websocket, "remote_address", None) or ("",))[0]
             cur_wifi_ip = await asyncio.to_thread(_get_wifi_ip, iface)
@@ -442,6 +487,7 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
                 await websocket.close(1008, "hotspot peer only")
                 return
             active_ws[0] = websocket
+            peer_connected = True
             ws_seq = 0
 
             def ws_enc(payload: bytes) -> bytes:
@@ -475,9 +521,12 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
                     sid_c = int(cand["session_id"])
                     if str(sid_c) in deleted_ids:
                         continue
-                    ex = _existing_local_ogg_paths(sid_c)
+                    ex = _existing_local_ogg_paths(sid_c, int(cand["size"]), sn)
                     if ex is not None:
                         ws_results.append({"session_id": sid_c, "status": "exists", "ogg_path": str(ex)})
+                        continue
+                    if not enough_space(get_staging_dir(), int(cand["size"]), 5):
+                        ws_results.append({"session_id": sid_c, "status": "storage_low", "reason": "storage_low"})
                         continue
                     cur["sid"] = sid_c
                     cur["size"] = int(cand["size"])
@@ -513,6 +562,7 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
                         if info.get("status") != 0:
                             await websocket.close(1008, "file list unavailable")
                             return
+                        listing_received = True
                         if info.get("count", 0) > 0:
                             jlen = struct.unpack_from("<H", dec, 6)[0]
                             bdata = dec[8 + jlen :]
@@ -522,14 +572,14 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
                                 if (fsz_e > 0 and sid_e != cur["sid"]
                                         and not any(q["session_id"] == sid_e for q in queue + ws_results)):
                                     queue.append({"session_id": sid_e, "size": fsz_e})
-                                    if str(sid_e) not in deleted_ids and _existing_local_ogg_paths(sid_e) is None:
+                                    if str(sid_e) not in deleted_ids and _existing_local_ogg_paths(sid_e, fsz_e, sn) is None:
                                         requested[sid_e] = fsz_e
                                         meter.rows[sid_e] = dict(session_id=sid_e, size=fsz_e, received=0, state="waiting")
                             cur["total"] = sum(
                                 1
                                 for q in queue
                                 if str(q["session_id"]) not in deleted_ids
-                                and _existing_local_ogg_paths(int(q["session_id"])) is None
+                                and _existing_local_ogg_paths(int(q["session_id"]), int(q["size"]), sn) is None
                             )
                         if not cur["sid"]:
                             await next_dl()
@@ -557,7 +607,7 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
                             meter.update(cur["sid"], len(buf), "verifying")
                             entry = await asyncio.to_thread(
                                 _verified_payload, cur["sid"], cur["size"], bytes(buf), app_rsa_keys,
-                                sn_tail)
+                                sn_tail, sn)
                             ws_results.append(entry)
                             verified = entry["status"] == "new"
                             if not verified:
@@ -612,9 +662,17 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
             response.update(ok=ok, mode="wifi_manual", requested=requested,
                             downloaded_count=sum(x["status"] == "new" for x in ws_results), files=ws_results)
             if not ok:
-                response["error"] = "Wi-Fi 快传未完成，已保留校验通过的录音"
+                if not peer_connected:
+                    response["error"] = "已连接热点，胶囊未与 Mac 建立传输连接。请检查本地网络权限或防火墙设置"
+                elif not listing_received:
+                    response["error"] = "已连接胶囊，但没有收到有效录音清单"
+                elif any(item.get("status") == "storage_low" for item in ws_results):
+                    response["error"] = "空间不足，已保留胶囊上的原件和本机进度"
+                else:
+                    response["error"] = "Wi-Fi 接收或校验未完成，已保留可用进度"
             return response
         finally:
+            _emit("正在关闭胶囊热点并恢复原网络", 99)
             ws_server.close()
             try:
                 await asyncio.wait_for(ws_server.wait_closed(), timeout=15)
@@ -631,13 +689,18 @@ async def _run_wifi_transfer_async(on_progress=None, return_ssid="", on_bytes=No
             except Exception:
                 pass
             if restore_record.exists():
-                status = await asyncio.to_thread(_restore_original_wifi, iface, hotspot_ssid, orig_ssid, restore_record)
+                try:
+                    status = await asyncio.to_thread(_restore_original_wifi, iface, hotspot_ssid, orig_ssid, restore_record)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    status = {"restored": False}
                 response.update(status)
                 if status["restored"]:
                     _emit("Mac 网络已恢复", 100 if response.get("ok") else 0)
                 else:
-                    response.update(ok=False, error="尚未确认 Mac 网络恢复，请检查 Wi-Fi")
-                    _emit(response["error"], 0)
+                    # 网络恢复与录音校验分别报告，保留已接收的文件和实际的失败原因。
+                    response["network_warning"] = "尚未确认原网络，请在 Mac 的 Wi-Fi 菜单检查"
+                    prefix = "录音已校验。" if response.get("ok") else ""
+                    _emit(prefix + response["network_warning"], 100 if response.get("ok") else 0)
     finally:
         if latest:
             publish_snapshot(get_staging_dir(), dict(latest, active=False, speed=0, finished_at=int(time.time())))

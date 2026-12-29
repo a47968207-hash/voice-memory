@@ -110,6 +110,11 @@ class TransferTests(unittest.TestCase):
             self.assertTrue(rec.exists())
             self.assertGreater(run.call_count, 1)
             self.assertTrue(all(call.args[0][-1] == "Home" for call in run.call_args_list))
+            run.reset_mock()
+            ip.return_value = "10.0.0.24"
+            self.assertFalse(wifi_transfer._restore_original_wifi("en0", "Pin", "Home", rec)["restored"])
+            self.assertTrue(rec.exists())
+            run.assert_not_called()
             ip.return_value = "10.0.0.8"
             self.assertTrue(wifi_transfer._restore_original_wifi("en0", "Pin", "Home", rec)["restored"])
             self.assertFalse(rec.exists())
@@ -272,13 +277,25 @@ class LocalVerificationTests(unittest.IsolatedAsyncioTestCase):
             get_staging_dir=lambda: root, get_keys_dir=lambda: root, get_known_private_key_paths=lambda _: [],
             load_device_state=lambda: {}, load_pem_private_key=MagicMock(), _sync_progress={},
             _list_files_async=AsyncMock(return_value=[dict(session_id=42, size=len(payload))]),
-            _existing_local_ogg_paths=lambda _: None, _receive_file=received,
+            _existing_local_ogg_paths=lambda *_: None, _receive_file=received,
             _active_recording_async=AsyncMock(return_value=False), finalize_verified_recording=final,
         ).items():
             self.enterContext(patch.object(driver, key, mocked))
         self.root, self.received, self.final = root, received, final
         self.good = (payload, flags, None)
         self.send = self.enterContext(patch.object(driver, "_send_cmd_async", AsyncMock()))
+
+    async def test_manual_checks_recording_and_space_before_downloading(self):
+        for value in (42, None, ConnectionError()):
+            driver._active_recording_async.side_effect = [value]
+            result = await driver._sync_ble_files_async()
+            self.assertFalse(result["ok"])
+            self.received.assert_not_awaited()
+        with patch.object(driver, "enough_space", return_value=False):
+            result = await driver._sync_ble_files_async()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["files"][0]["reason"], "storage_low")
+            self.received.assert_not_awaited()
 
     async def test_160_decodes_once_and_never_auto_deletes(self):
         result = await driver._sync_ble_files_async(auto_delete_from_device=True)
@@ -333,7 +350,7 @@ class LocalVerificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_unexpected_end_during_new_recording_defers_retry(self):
         raw, meta, _ = self.good
         self.received.return_value = raw, dict(meta, end_error=4), None
-        driver._active_recording_async.return_value = 7
+        driver._active_recording_async.side_effect = [0, 7]
         result = await driver._sync_ble_files_async()
         self.received.assert_awaited_once()
         self.assertEqual(result["downloaded_count"], 0)
@@ -375,7 +392,35 @@ class LocalVerificationTests(unittest.IsolatedAsyncioTestCase):
 class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
     """Simulate a hotspot locally. No credentials, network changes or device access."""
 
-    async def run_transfer(self, mismatch, multiple=False):
+    async def test_wifi_retry_uses_same_paired_device_without_address_scan(self):
+        first, second = AsyncMock(), AsyncMock()
+        first.connect.side_effect = TimeoutError()
+        second.is_connected = True
+        a, b = object(), object()
+        constructor = MagicMock(side_effect=[first,second])
+        discovered = AsyncMock(side_effect=[dict(found=True,serial_number="test",address="a"),
+                                             dict(found=True,serial_number="test",address="b")])
+        with patch.dict(sys.modules, {"bleak": SimpleNamespace(BleakClient=constructor)}), \
+                patch.object(wifi_transfer, "_find_target_device_async", discovered), \
+                patch.object(wifi_transfer, "_fresh_ble_device", side_effect=[a,b]), \
+                patch.object(asyncio, "sleep", AsyncMock()):
+            client, sn = await wifi_transfer._connect_scanned(["test"], MagicMock())
+        self.assertEqual(sn,"test")
+        self.assertIs(client,second)
+        self.assertEqual([call.args[0] for call in constructor.call_args_list], [a,b])
+        first.disconnect.assert_awaited_once()
+
+    async def test_wifi_will_not_retarget_another_recorder(self):
+        discovered = AsyncMock(return_value=dict(found=True,serial_number="other",address="b"))
+        constructor = MagicMock()
+        with patch.dict(sys.modules, {"bleak": SimpleNamespace(BleakClient=constructor)}), \
+                patch.object(wifi_transfer, "_find_target_device_async", discovered), \
+                patch.object(asyncio, "sleep", AsyncMock()):
+            client, _ = await wifi_transfer._connect_scanned(["test"], MagicMock())
+        constructor.assert_not_called()
+        self.assertIsNone(client)
+
+    async def run_transfer(self, mismatch, multiple=False, restored=True):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         source = bytes(range(251)) * 80
         prefix = source[:14500]
@@ -383,7 +428,7 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
         saved.save(prefix, force=True)
         updates = []
         client = AsyncMock()
-        client.is_connected = False
+        client.is_connected = True
         cipher = MagicMock()
         cipher.encrypt.side_effect = cipher.decrypt.side_effect = lambda nonce, raw, aad: raw
 
@@ -400,8 +445,10 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
         serve = AsyncMock(return_value=fake_server)
         server = SimpleNamespace(serve=serve)
         sockets = SimpleNamespace(asyncio=SimpleNamespace(server=server))
+        target = object()
+        constructor = MagicMock(return_value=client)
         self.enterContext(patch.dict(sys.modules, {
-            "bleak": SimpleNamespace(BleakClient=MagicMock(return_value=client)),
+            "bleak": SimpleNamespace(BleakClient=constructor),
             "websockets": sockets,
             "websockets.asyncio": sockets.asyncio,
             "websockets.asyncio.server": server,
@@ -423,12 +470,13 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
             await serve.call_args.args[0](ws)
             return ws.local_address[0]
 
-        restore = MagicMock(return_value=dict(restored=True))
+        restore = MagicMock(return_value=dict(restored=restored))
         final = MagicMock(side_effect=lambda **kw: dict(status="new", session_id=kw["sid"]))
         for name, replacement in dict(
             get_notepin_dir=lambda: root, get_staging_dir=lambda: root, get_keys_dir=lambda: root,
             return_network=lambda _: ("en0", "10.0.0.8", "Home"), recover_network=lambda: True,
             disconnect_notepin=MagicMock(), _acquire_process_ble_lock=lambda: True, _release_process_ble_lock=MagicMock(),
+            _fresh_ble_device=lambda address: target,
             list_paired_serials=lambda: ["TestDevice"], _find_target_device_async=AsyncMock(return_value={
                 "found": True, "address": "fake", "serial_number": "TestDevice"}),
             load_device_credentials=lambda _: dict(bind_token="test", sn_signature="YWJj"),
@@ -436,15 +484,17 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
             ChaCha20Poly1305=MagicMock(return_value=cipher), bind_handshake=AsyncMock(return_value=(0, None)),
             get_known_private_key_paths=lambda _: [], load_device_state=lambda: {"deleted_ids": ["19"]}, _preferred=MagicMock(return_value=False),
             _get_wifi_ip=lambda _: ws.local_address[0], _join_hotspot=connect,
-            _existing_local_ogg_paths=lambda sid: root / "18.ogg" if sid == 18 else None,
+            _existing_local_ogg_paths=lambda sid, *_: root / "18.ogg" if sid == 18 else None,
             _restore_original_wifi=restore, finalize_verified_recording=final, SN_SIG_SEND_REPEATS=1,
         ).items():
             self.enterContext(patch.object(wifi_transfer, name, replacement))
 
         result = await wifi_transfer._run_wifi_transfer_async(return_ssid="Home", on_bytes=updates.append)
+        constructor.assert_called_once_with(target, timeout=15.0)
         restore.assert_called_once()
         self.assertEqual(restore.call_args.args[2], "Home")
-        self.assertTrue(result["restored"])
+        self.assertEqual(result["restored"], restored)
+        self.assertEqual(bool(result.get("network_warning")), not restored)
         command, request = wifi_transfer._parse_wifi_packet(ws.send.call_args_list[0].args[0][4:])
         self.assertEqual((command, request["start"]), (12, offset))
         if mismatch:
@@ -468,6 +518,12 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wifi_continues_ble_checkpoint_and_restores_network(self):
         await self.run_transfer(False)
+
+    async def test_verified_audio_survives_unconfirmed_network_recovery(self):
+        await self.run_transfer(False, restored=False)
+
+    async def test_incomplete_audio_stays_incomplete_with_network_warning(self):
+        await self.run_transfer(True, restored=False)
 
     async def test_wifi_mismatch_keeps_ble_checkpoint_and_restores_network(self):
         await self.run_transfer(True)

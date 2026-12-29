@@ -11,6 +11,7 @@ import time
 import sys
 
 from notepin import driver
+from recording_integrity import receipt
 import run_batch
 import sync_openpin
 from dashboard import scheduler, power
@@ -93,6 +94,18 @@ class AutoSync:
         self.sources = root / 'config/last_sources.json'
         self.summary_mtime = self._mtime()
         self.lock = threading.RLock()
+        self.inventory_at = ""
+        self.device = ""
+        self.stop_at = 0
+        self.local_error = ""
+        self.worker = None
+        self.local_path = root / "config/local_processing.json"
+        self.work = threading.Event()
+        self.last_update = ""
+        self.next_schedule_check = 0
+        self.connected_since = None
+        self.recording_since = None
+        self.connections = 0
 
     def start(self):
         if self.driver_enabled and self.config.exists():
@@ -170,7 +183,17 @@ class AutoSync:
                 message = "已连接 · 未找到 Apple 录音目录"
             queue = run_batch._safe_read_state(self.queue)
             wifi = queue.get("wifi", {})
-            return {"wifi_pending": [{"session_id": sid, "size": size} for sid, size in sorted(wifi.items())],
+            records = queue.get("observed", {})
+            return {"recent": queue.get("recent", [])[-20:],
+                    "connected_since": self.connected_since,
+                    "recording_since": self.recording_since,
+                    "connections": self.connections,
+                    "active_since": queue.get("recording", {}).get("detected_at", ""),
+                    "missing": [{"session_id": key, **value} for key, value in queue.get("missing", {}).items()],
+                    "storage_low": any(v.get("reason") == "storage_low" for v in records.values()),
+                    "inventory_at": queue.get("inventory_at", ""), "updated_at": self.last_update,
+                    "local_error": self.local_error, "local_pending": self.local_path.exists(),
+                    "wifi_pending": [{"session_id": sid, "size": size} for sid, size in sorted(wifi.items())],
                     "transfer_pending": len(queue.get("waiting", [])), "transfer_waiting": queue.get("waiting", []),
                     "transfer_ready": len(queue.get("ready", [])), "options": self.options, "report": self.last_report,
                     "phone_until": self.phone_until, "readings": power.readings(self.root),
@@ -184,6 +207,7 @@ class AutoSync:
             if not self.enabled and not self.scheduled and phase not in ("off", "transcribing", "phone"):
                 phase, message = "off", "手动同步"
             self.message, self.phase = message, phase
+            self.last_update = dt.datetime.now().isoformat(timespec="seconds")
             try:
                 run_batch._atomic_write_json(self.state_file, {
                     **self.status(), "checked_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -206,6 +230,9 @@ class AutoSync:
         with self.lock:
             run_batch._atomic_write_json(self.config, cfg)
             if not cfg["history"]:
+                queue = run_batch._safe_read_state(self.queue)
+                if queue.pop("recent", None):
+                    run_batch._atomic_write_json(self.queue, queue)
                 run_batch._atomic_write_json(self.root / "config/device_readings.json",
                                              power.readings(self.root)[-1:])
             self.options = cfg
@@ -238,13 +265,13 @@ class AutoSync:
         cutoff = state.get("openpin_watermark_ts", 0)
         for marker in (driver.get_recordings_dir()).glob("*.complete.json"):
             sid = marker.name.split(".")[0]
-            if sid in synced or f"{sid}.ogg" in synced:
-                continue
             if sid.isdigit() and 1700000000 < int(sid) < cutoff:
                 continue
             audio = marker.parent / f"{sid}.ogg"
             if audio.is_file() and not (marker.parent / f"{sid}.deleted").exists():
-                if sync_openpin._read_builtin_driver_sidecars(marker.parent, sid)["driver_verified"]:
+                info = sync_openpin._read_builtin_driver_sidecars(marker.parent, sid)
+                if info["driver_verified"] and not sync_openpin.already_imported(
+                        synced, sid, audio.name, info.get("digest")):
                     return True
         return False
 
@@ -253,77 +280,261 @@ class AutoSync:
         return self.options["ble_max_mb"] * 1024 * 1024
 
     def select_ble(self, current):
-        """只读取文件清单。超出上限的原音等用户确认 Wi-Fi 快传。"""
         limit = self.ble_limit
-        small = {sid: size for sid, size in current.items() if not limit or size <= limit}
-        deferred = {str(sid): size for sid, size in current.items() if sid not in small}
-        queue = run_batch._safe_read_state(self.queue)
-        if deferred != queue.get("wifi", {}):
-            self.track_transfer({}, {"deferred": deferred})
-        return small
+        return {sid: size for sid, size in current.items() if not limit or size <= limit}
+
+    def remember_recording(self, sid):
+        if type(sid) is not int or sid <= 0:
+            return
+        with self.lock:
+            queue = run_batch._safe_read_state(self.queue)
+            last = queue.get("recording", {})
+            if last.get("session_id") == str(sid):
+                return
+            if last:
+                queue.setdefault("observed", {})[last["session_id"]] = last
+            now = dt.datetime.now().isoformat(timespec="seconds")
+            queue["recording"] = {"session_id": str(sid), "detected_at": now, "first_seen": now,
+                                  "last_seen": now, "size": 0}
+            run_batch._atomic_write_json(self.queue, queue)
+
+    def observe(self, snapshot):
+        """完整清单只决定可接收项。暂时找不到的原件仍须保留。"""
+        with self.lock:
+            queue = run_batch._safe_read_state(self.queue)
+            now = dt.datetime.now().isoformat(timespec="seconds")
+            device = snapshot.get("device") or ""
+            old = queue.get("observed", {})
+            active = queue.pop("recording", {})
+            if active:
+                if self.stop_at:
+                    active["stop_notice"] = self.stop_at
+                old.setdefault(active["session_id"], active)
+            missing = queue.get("missing", {})
+            for key in set(queue.get("waiting", [])) | set(queue.get("wifi", {})):
+                old.setdefault(key, {"size": queue.get("wifi", {}).get(key, 0)})
+            seen = {}
+            verified = set()
+            for item in snapshot["files"]:
+                key, size = str(item["session_id"]), int(item["size"])
+                prior = old.get(key, {})
+                if device and prior.get("device") and prior["device"] != device:
+                    missing[prior["device"] + "/" + key] = prior
+                    prior = {}
+                prior = missing.pop(device + "/" + key, prior)
+                if not prior:
+                    prior = missing.pop("/" + key, {})
+                if item.get("excluded") or item.get("already_on_mac"):
+                    if prior and not item.get("excluded"):
+                        verified.add(key)
+                    continue
+                if size <= 0:
+                    continue
+                seen[key] = {**prior, "size": size, "device": device,
+                             "first_seen": prior.get("first_seen", now), "last_seen": now}
+                if self.stop_at and len(snapshot["files"]) == 1:
+                    seen[key].setdefault("stop_notice", self.stop_at)
+            for key, prior in old.items():
+                if key not in seen and key not in verified and not any(
+                        str(f["session_id"]) == key and f.get("excluded") for f in snapshot["files"]):
+                    missing[prior.get("device", "") + "/" + key] = prior
+            current = {int(key): row["size"] for key, row in seen.items()}
+            small = self.select_ble(current)
+            wifi = {k: v["size"] for k, v in seen.items() if int(k) not in small}
+            queue.update(observed=seen, missing=missing, inventory_at=now,
+                         waiting=sorted(map(str, small)), wifi=wifi,
+                         ready=sorted((set(queue.get("ready", [])) | verified) - set(seen)))
+            if verified:
+                queue.pop("retry_at", None)
+                self.local_done = False
+            run_batch._atomic_write_json(self.queue, queue)
+            self.device, self.inventory_at = device, now
+            if seen or time.time() - self.stop_at >= 18:
+                self.stop_at = 0
+            return small
 
     def track_transfer(self, requested, result, *, process=True):
-        queue = run_batch._safe_read_state(self.queue)
-        ready, waiting = set(queue.get("ready", [])), set(queue.get("waiting", []))
-        wifi = {str(k): size for k, size in result.get("deferred", queue.get("wifi", {})).items()}
-        if process:
-            waiting.update(map(str, requested))
-        if result.get("mode") == "wifi_manual" and self.ble_limit:
-            wifi.update({str(k): v for k, v in requested.items() if v > self.ble_limit})
-        waiting.difference_update(wifi)
-        for entry in result.get("files", []):
-            key = str(entry.get("session_id"))
-            if entry.get("status") in ("new", "exists") and (key in waiting or key in wifi):
-                waiting.discard(key)
-                wifi.pop(key, None)
-                if process:
-                    ready.add(key)
-        if ready:
-            self.local_done = False
-        queue.update(ready=sorted(ready), waiting=sorted(waiting))
-        if wifi:
-            queue["wifi"] = wifi
-        else:
-            queue.pop("wifi", None)
-        run_batch._atomic_write_json(self.queue, queue)
+        with self.lock:
+            queue = run_batch._safe_read_state(self.queue)
+            ready, waiting = set(queue.get("ready", [])), set(queue.get("waiting", []))
+            wifi = queue.get("wifi", {})
+            observed = queue.get("observed", {})
+            now = dt.datetime.now().isoformat(timespec="seconds")
+            for sid, size in {**requested, **result.get("deferred", {})}.items():
+                key = str(sid)
+                row = observed.setdefault(key, {"device": self.device, "first_seen": now})
+                row.update(size=size, last_seen=now)
+                if self.ble_limit and size > self.ble_limit:
+                    wifi[key] = size
+                elif process:
+                    waiting.add(key)
+                    wifi.pop(key, None)
+                if sid in requested:
+                    row.setdefault("started", now)
+                    row.pop("reason", None)
+            waiting.difference_update(wifi)
+            for entry in result.get("files", []):
+                key = str(entry.get("session_id"))
+                if key not in observed and key not in waiting and key not in wifi:
+                    continue
+                if entry.get("status") in ("new", "exists"):
+                    waiting.discard(key)
+                    wifi.pop(key, None)
+                    prior = observed.pop(key, {})
+                    if prior and self.options["history"]:
+                        history = queue.get("recent", [])
+                        history.append({**prior, "session_id": key, "verified_at": now, "result": "verified",
+                                        **{k: entry[k] for k in ("attempts", "transfer_seconds", "verification_seconds") if k in entry}})
+                        queue["recent"] = history[-100:]
+                    queue.get("missing", {}).pop(prior.get("device", self.device) + "/" + key, None)
+                    if process:
+                        ready.add(key)
+                        queue.pop("retry_at", None)
+                        self.local_done = False
+                elif key in observed:
+                    observed[key]["reason"] = entry.get("reason") or entry.get("status")
+            queue.update(ready=sorted(ready), waiting=sorted(waiting), observed=observed, wifi=wifi)
+            run_batch._atomic_write_json(self.queue, queue)
 
     def reconcile_transfer(self):
-        """接收中途退出后，以驱动写入的逐份校验记录为准。"""
-        queue = run_batch._safe_read_state(self.queue)
-        pending = set(queue.get("waiting", [])) | set(queue.get("wifi", {}))
-        if pending:
-            directory = driver.get_recordings_dir()
-            found = [key for key in pending if str(key).isdigit() and
-                     (directory / f"{key}.ogg").is_file() and
-                     sync_openpin._read_builtin_driver_sidecars(directory, key)["driver_verified"]]
-            if found:
-                self.track_transfer([], {"files": [{"session_id": key, "status": "exists"} for key in found]})
-                queue = run_batch._safe_read_state(self.queue)
-        return queue
-
-    def process_local(self, all_sources=False):
-        success = self.transcribe(all_sources=True) if all_sources else self.transcribe()
-        if self.queue.exists():
+        """只有与原件匹配的校验记录可以结束待办。"""
+        with self.lock:
             queue = run_batch._safe_read_state(self.queue)
+            pending = dict(queue.get("observed", {}))
+            for key in set(queue.get("waiting", [])) | set(queue.get("wifi", {})):
+                pending.setdefault(key, {"size": queue.get("wifi", {}).get(key)})
+            pending.update(queue.get("missing", {}))
+            if not pending:
+                return queue
+            directory = driver.get_recordings_dir()
+            if not isinstance(directory, Path):
+                return queue
+            changed = False
+            for identity, row in pending.items():
+                key = identity.rsplit("/", 1)[-1]
+                if not key.isdigit():
+                    continue
+                deleted = (directory / f"{key}.deleted").is_file()
+                if not deleted:
+                    record = receipt(directory, key, row.get("size") or None, device=row.get("device"))
+                    if not record or not record.get("sha256"):
+                        continue
+                if "/" in identity:
+                    queue.get("missing", {}).pop(identity, None)
+                else:
+                    queue.get("observed", {}).pop(key, None)
+                    queue.get("wifi", {}).pop(key, None)
+                    queue["waiting"] = [k for k in queue.get("waiting", []) if k != key]
+                if not deleted:
+                    queue["ready"] = sorted(set(queue.get("ready", [])) | {key})
+                    queue.pop("retry_at", None)
+                    self.local_done = False
+                changed = True
+            if changed:
+                run_batch._atomic_write_json(self.queue, queue)
+            return queue
+
+    def process_local(self, all_sources=False, retry_uid=None):
+        """单次命令行操作同步完成，常驻接收器只登记持久任务。"""
+        if self.worker is None:
+            return self.run_local(all_sources, retry_uid)
+        with self.lock:
+            tasks = run_batch._safe_read_state(self.local_path)
+            key = "all" if all_sources else ("retry:" + retry_uid if retry_uid else "pin")
+            if key not in tasks or key == "all" or self.in_batch:
+                tasks[key] = {"token": time.time_ns()}
+                run_batch._atomic_write_json(self.local_path, tasks)
+        self.work.set()
+        return True
+
+    def local_loop(self):
+        while not self.closing:
+            self.work.wait(5)
+            self.work.clear()
+            if self.closing:
+                return
+            try:
+                with self.lock:
+                    tasks = run_batch._safe_read_state(self.local_path)
+                    due = [k for k in tasks if tasks[k].get("after", 0) <= time.time()]
+                    if not due:
+                        continue
+                    key = "all" if "all" in due else due[0]
+                    token = tasks[key]["token"]
+                    self.in_batch = True
+                uid = key[6:] if key.startswith("retry:") else None
+                success = self.run_local(key == "all", uid)
+                with self.lock:
+                    tasks = run_batch._safe_read_state(self.local_path)
+                    if tasks.get(key, {}).get("token") == token:
+                        if success or uid:
+                            del tasks[key]
+                        else:
+                            attempts = min(tasks[key].get("attempts", 0) + 1, 7)
+                            tasks[key].update(attempts=attempts, after=time.time() + 60 * 2**(attempts-1))
+                    if tasks:
+                        run_batch._atomic_write_json(self.local_path, tasks)
+                    else:
+                        self.local_path.unlink(missing_ok=True)
+                    self.local_error = "" if success else "本机处理未完成，将自动重试"
+                    if uid and not success:
+                        self.retry_after[uid] = time.time() + 300
+                    if key == "all" and success:
+                        self.last_report = dt.datetime.now().strftime("%m-%d %H:%M · ") + self.report()
+                    self.in_batch = False
+                    self.update(self.phase, self.message)
+                if len(due) > 1:
+                    self.work.set()
+                self.wake.set()
+            except Exception:
+                self.in_batch = False
+                self.local_error = "本机处理异常，原音已保留，稍后重试"
+                self.wake.set()
+                time.sleep(5)
+
+    def run_local(self, all_sources=False, retry_uid=None):
+        with self.lock:
+            started = set(run_batch._safe_read_state(self.queue).get("ready", []))
+        if retry_uid:
+            return self.transcribe(retry_uid=retry_uid)
+        success = self.transcribe(all_sources=True) if all_sources else self.transcribe()
+        if not started:
+            return success
+        state = run_batch._safe_read_state(self.root / "config/state.json")
+        synced = state.get("openpin_synced", {})
+        cutoff = state.get("openpin_watermark_ts", 0)
+        with self.lock:
+            # 转写期间收到的新录音即使未被本次批处理看到，也会留在下一轮。
+            queue = run_batch._safe_read_state(self.queue)
+            ready = set(queue.get("ready", []))
+            directory = driver.get_recordings_dir()
             if success:
-                # 已导入的转写失败由单文件重试接管，未导入的正常副本继续排队。
-                synced = run_batch._safe_read_state(self.root / "config/state.json").get("openpin_synced", {})
-                directory = driver.get_recordings_dir()
-                cutoff = run_batch._safe_read_state(self.root / "config/state.json").get("openpin_watermark_ts", 0)
-                queue["ready"] = [key for key in queue.get("ready", []) if key not in synced and
-                                  not (key.isdigit() and 1700000000 < int(key) < cutoff) and
-                                  f"{key}.ogg" not in synced and (directory / f"{key}.ogg").is_file()
-                                  and sync_openpin._read_builtin_driver_sidecars(directory, key)["driver_verified"]]
-                if queue["ready"]:
-                    queue["retry_at"] = time.time() + 300
+                for key in started & ready:
+                    local = receipt(directory, key) if isinstance(directory, Path) else {}
+                    if (sync_openpin.already_imported(synced, key, f"{key}.ogg", local.get("sha256")) or
+                            (key.isdigit() and 1700000000 < int(key) < cutoff)):
+                        ready.discard(key)
+                    elif not local:
+                        ready.discard(key)
+                        queue.setdefault("missing", {})["/" + key] = {"reason": "local_missing"}
+            for record in queue.get("recent", []):
+                key = record["session_id"]
+                if key in started and key not in ready:
+                    imported = synced.get(key) or synced.get(f"{key}.ogg") or {}
+                    record["result"] = imported.get("skipped") or ("imported" if imported else "check_local")
+                    record["processed_at"] = dt.datetime.now().isoformat(timespec="seconds")
+            queue["ready"] = sorted(ready)
+            if ready and ready <= started:
+                queue["retry_at"] = time.time() + (300 if success else 60)
             else:
-                queue["retry_at"] = time.time() + 60
+                queue.pop("retry_at", None)
             run_batch._atomic_write_json(self.queue, queue)
         return success
 
     def transcribe(self, all_sources=False, retry_uid=None):
         self.in_batch = True
-        self.update("transcribing", "正在本机转写")
+        if self.worker is None:
+            self.update("transcribing", "正在本机转写")
         try:
             cmd = [str(self.root / ".venv/bin/python"), str(self.root / "scripts/run_batch.py"),
                    "--wait-lock-seconds", "60"]
@@ -334,19 +545,20 @@ class AutoSync:
             try:
                 res = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=10800)
             except (subprocess.SubprocessError, OSError):
-                self.update("warning", "转写稍后重试")
                 return False
             if res.returncode:
-                if not self.pending():
-                    self.update("warning", "请检查笔记同步")
-                else:
-                    self.update("warning", "转写稍后重试")
                 return False
+            if all_sources:
+                report = self.source_status()
+                if report.get("pin") in {"error", "storage_low"} or report.get("apple") in {"error", "storage_low"}:
+                    self.last_report = self.report()
+                    return False
             self.last_run = dt.datetime.now().isoformat(timespec="seconds")
             return True
         finally:
             self.change += 1
-            self.in_batch = False
+            if self.worker is None:
+                self.in_batch = False
 
     def poll_request(self):
         try:
@@ -364,11 +576,13 @@ class AutoSync:
             self.next_list = 0
             self.received = False
             if token:
+                self.inventory_at = ""
                 self.deadline = time.time() + 300
 
     def release(self):
         if driver.connection_status().get("connected"):
             driver.disconnect_notepin()
+        self.connected_since = self.recording_since = None
         self.release_pending = self.was_connected = False
         self.next_list = self.next_reading = self.idle_since = 0
         self.previous = {}
@@ -379,6 +593,7 @@ class AutoSync:
                 self.request.unlink()
         except FileNotFoundError:
             pass
+        scheduler.finished(self.root)
         self.last_request = None
         self.scheduled = False
         self.last_report = dt.datetime.now().strftime("%m-%d %H:%M · ") + report
@@ -391,7 +606,14 @@ class AutoSync:
         if not self.process_local(all_sources=True):
             self.last_report = "本机处理未完成，将自动重试"
             return False
-        message = "已检查本机和胶囊" if self.driver_enabled else "已检查本机"
+        message = self.report() if self.worker is None else "胶囊已检查 · 本机处理已排队"
+        self.close_request(message)
+        return True
+
+    def report(self):
+        message = "已检查本机和胶囊" if self.inventory_at else "已检查本机"
+        if self.driver_enabled and not self.inventory_at:
+            message += " · 胶囊待检查"
         if self.received:
             message = "蓝牙接收完成，已检查本机录音"
         sources = self.source_status()
@@ -402,8 +624,18 @@ class AutoSync:
         deferred = run_batch._safe_read_state(self.queue).get("wifi", {})
         if deferred:
             message += f" · {len(deferred)} 份待 Wi-Fi 快传"
-        self.close_request(message)
-        return True
+        q = run_batch._safe_read_state(self.queue)
+        if q.get("waiting"):
+            message += f" · {len(q['waiting'])} 份待补传"
+        if q.get("missing"):
+            message += f" · {len(q['missing'])} 份源文件暂未找到"
+        if sources.get("failed"):
+            message += f" · {sources['failed']} 份处理失败，等待重试"
+        if sources.get("apple") in {"error","storage_low"}:
+            message += " · Apple 录音读取失败"
+        if sources.get("pin") in {"error","storage_low"}:
+            message += " · 胶囊文件导入失败"
+        return message
 
     def pause(self, message, duration):
         self.release()
@@ -445,12 +677,15 @@ class AutoSync:
                 except FileNotFoundError:
                     requested = None
                 if requested and requested != self.paused_request and not self.busy():
-                    if self.transcribe(all_sources=True):
+                    if self.process_local(all_sources=True):
                         self.paused_request = requested
                     self.update("phone", "已为 iPhone 暂停连接")
                 return min(30, remaining)
             self.phone_until = self.retry = self.quiet_until = 0
             self.update("waiting" if self.enabled else "off", "已结束 iPhone 配对等待")
+        if time.monotonic() >= self.next_schedule_check:
+            scheduler.catch_up(self.root)
+            self.next_schedule_check = time.monotonic() + 60
         self.poll_request()
         if self.notice.is_set():
             self.notice.clear()
@@ -464,19 +699,23 @@ class AutoSync:
         if not self.scheduled:
             # 只恢复已经接收的本机任务，不为重试转写而建立设备连接。
             queue = self.reconcile_transfer()
-            if queue.get("ready") and time.time() >= queue.get("retry_at", 0):
+            if (queue.get("ready") and time.time() >= queue.get("retry_at", 0)
+                    and not self.local_path.exists()):
                 self.process_local()
-                return 10
-            if time.time() >= self.retry_block:
+                if self.worker is None:
+                    return 10
+            if time.time() >= self.retry_block and not self.local_path.exists():
                 self.retry_block = time.time() + 60
                 for uid, row in run_batch._safe_read_state(self.root / "config/state.json").get("processed_files", {}).items():
                     if (row.get("status") in ("failed", "in_progress") and not row.get("user_deleted")
                             and max(row.get("retry_at", 0), self.retry_after.get(uid, 0)) <= time.time()):
                         if not any((self.root / row[key]).is_file() for key in ("archived_path", "inbox_path") if row.get(key)):
                             continue
-                        if not self.transcribe(retry_uid=uid):
+                        if not self.process_local(retry_uid=uid):
                             self.retry_after[uid] = time.time() + 300
-                        return 10
+                        if self.worker is None:
+                            return 10
+                        break
             if self.release_pending:
                 self.release()
             if not self.enabled:
@@ -485,6 +724,13 @@ class AutoSync:
                 return self.pause("夜间节能中", 60)
             if self.quiet_until > time.monotonic():
                 return 60
+        elif power.quiet(self.options):
+            if not self.local_done:
+                self.local_done = self.process_local(all_sources=True)
+            if self.local_done:
+                self.release()
+                self.close_request("夜间节能 · 胶囊待下次补取，已安排本机检查")
+            return 60
         elif time.time() >= self.deadline:
             # 一个定时任务只在短时间内尝试连接。未取回的原件留在胶囊中。
             if not self.enabled:
@@ -518,13 +764,16 @@ class AutoSync:
 
     def recording_changed(self, command):
         if command in (20, 23) and (self.enabled or self.scheduled):
+            if command == 23:
+                self.stop_at = time.time()
             self.notice.set()
             self.wake.set()
 
     def check(self):
         if self.busy() or driver.get_sync_progress().get("active"):
             return 5
-        if not self.scheduled and self.enabled and self.pending():
+        if (not self.scheduled and self.enabled and not self.local_path.exists()
+                and time.time() >= run_batch._safe_read_state(self.queue).get("retry_at", 0) and self.pending()):
             # 即使本机转写尚未完成，也要接收后续录音。
             if not self.process_local():
                 self.next_list = 0
@@ -534,6 +783,7 @@ class AutoSync:
         cfg = self.options
         smart = cfg["mode"] == "smart"
         if not state.get("connected"):
+            self.connected_since = self.recording_since = None
             if (self.retry or self.was_connected) and not self.scheduled and not cfg["reconnect"]:
                 self.update("waiting", "等待手动连接")
                 return 30
@@ -576,15 +826,26 @@ class AutoSync:
             state = driver.refresh_battery()
             self.next_reading = time.monotonic() + 1800
             power.save_reading(self.root, state, cfg["history"])
+        if not self.connected_since:
+            self.connected_since = time.time()
+            self.connections += 1
         self.was_connected = True
-        if power.low(cfg, state) and not self.scheduled:
+        if power.low(cfg, state):
+            if self.scheduled:
+                self.update("saving", "电量不足 · 先检查本机录音")
+                self.next_reading = 0
+                return 60
             return self.pause("低电量保护中", 1800)
-        if driver.active_recording():
+        active = driver.active_recording()
+        if active != 0:
+            self.recording_since = self.recording_since or time.time()
+            self.remember_recording(active)
             self.idle_since = 0
             self.previous = {}
             self.next_list = 0
-            self.update("recording", "录音中")
+            self.update("recording", "录音中 · 监听停录通知")
             return min(cfg["interval"], 60) if smart else 5
+        self.recording_since = None
         self.retry = 0
         if not self.scheduled and time.monotonic() < self.next_list:
             self.update("idle", "智能监听中" if smart else "即时监听中")
@@ -592,9 +853,7 @@ class AutoSync:
         snapshot = driver.list_notepin_files()
         if not snapshot.get("ok"):
             raise ConnectionError()
-        current = {int(f["session_id"]): int(f["size"]) for f in snapshot["files"]
-                   if not f.get("already_on_mac") and not f.get("excluded") and f["size"] > 0}
-        current = self.select_ble(current)
+        current = self.observe(snapshot)
         self.ble_failures = {k: v for k, v in self.ble_failures.items() if current.get(k[0]) == k[1]}
         now = time.monotonic()
         eligible = {sid: size for sid, size in current.items()
@@ -602,6 +861,9 @@ class AutoSync:
         stable = {sid: size for sid, size in eligible.items() if self.previous.get(sid) == size}
         self.previous = current
         if not current:
+            if self.stop_at and 0 <= time.time() - self.stop_at < 18:
+                self.update("finishing", "等待胶囊保存录音")
+                return 4
             if self.scheduled:
                 self.next_list = time.monotonic() + (cfg["interval"] if smart else 30)
                 return 10 if self.complete_schedule() else 60
@@ -622,7 +884,7 @@ class AutoSync:
         if not stable or (self.scheduled and len(stable) != len(eligible)):
             self.update("finishing", "等待录音保存")
             return 4
-        if not (self.enabled or self.scheduled) or self.busy() or driver.active_recording():
+        if not (self.enabled or self.scheduled) or self.busy() or driver.active_recording() != 0:
             return 5
         self.update("receiving", "正在接收录音")
         if self.scheduled and not self.request.exists():
@@ -663,7 +925,8 @@ class AutoSync:
                 key = (sid, stable[sid])
                 count = min(5, self.ble_failures.get(key, (0, 0))[0] + 1)
                 self.ble_failures[key] = (count, time.monotonic() + min(3600, 300 * 2 ** (count - 1)))
-            self.update("warning", "传输未完成，稍后重试")
+            low_space = any(r.get("status") == "storage_low" for r in entries)
+            self.update("warning", "本机空间不足，原音与进度已保留" if low_space else "传输未完成，稍后重试")
             return 45
         if self.scheduled and not (set(current) - set(stable)):
             return 5 if self.complete_schedule() else 60
@@ -671,11 +934,15 @@ class AutoSync:
         return 5
 
     def loop(self):
+        self.worker = threading.Thread(target=self.local_loop, name="VoiceMemory-local", daemon=True)
+        self.worker.start()
+        self.work.set()
         driver.set_record_listener(self.recording_changed)
         try:
             self._run_loop()
         finally:
             driver.set_record_listener(None)
+            self.work.set()
 
     def _run_loop(self):
         while not self.closing:
@@ -699,6 +966,9 @@ class AutoSync:
             while not self.closing and time.monotonic() < deadline:
                 if self.wake.wait(max(0, min(5, deadline - time.monotonic()))):
                     break
+                if time.monotonic() >= self.next_schedule_check and not self.phone_until:
+                    scheduler.catch_up(self.root)
+                    self.next_schedule_check = time.monotonic() + 60
                 if self.enabled and self.phase in ("idle", "recording") and not driver.connection_status().get("connected"):
                     break
                 if not self.scheduled and self.request.exists() and (not self.phone_until or not self.paused_request):

@@ -166,6 +166,41 @@
     $("appleVerify").disabled=active;
     $("appleVerify").textContent=active?"检查中…":"检查读取";
   }
+  function showSyncIssues(a){
+    const lines=[];
+    const last=state.device?.last_wifi,live=state.device?.sync_progress;
+    const recover=state.device?.restore_pending && !live?.active && !state.activeJobId;
+    if(last?.phase==="failed" && !live?.active && !state.activeJobId)
+      lines.push("上次 Wi-Fi 快传 · "+last.message);
+    if(recover){
+      const done=last?.phase==="done" && last.restored===false ? last.message+"。" : "";
+      lines.push(done+"请检查 Mac 的 Wi-Fi。若仍连接胶囊热点，展开后可尝试恢复原网络。");
+    }
+    if(a.storage_low)lines.push("本机空间不足，原音和断点已保留。释放空间后可继续接收。");
+    for(const r of a.missing||[]){
+      const stamp=Number(r.session_id.split("/").at(-1));
+      const date=stamp>1700000000?new Date(stamp*1000).toLocaleString("zh-CN"):"录音";
+      const last=r.last_seen?"，上次见于 "+r.last_seen.replace("T"," "):"";
+      lines.push(date+" · "+(r.reason==="local_missing"?"本机副本暂未找到":"源文件暂未找到")+last+"。下次连接时复查。");
+    }
+    if(a.local_error)lines.push(a.local_error);
+    const s=a.sources||{};
+    if(s.failed)lines.push("上次定时检查有 "+s.failed+" 份转写失败，请在会话中查看重试进度。");
+    if(s.apple_read_check?.waiting)lines.push("Apple 有 "+s.apple_read_check.waiting+" 份录音尚未下载，下一次定时检查会继续获取。");
+    if(["permission_denied","error","dir_not_found","storage_low"].includes(s.apple))
+      lines.push("Apple 录音未完成读取，请在「更多」中检查本机来源。");
+    if(["error","storage_low"].includes(s.pin))lines.push("胶囊原音导入失败，请检查磁盘空间和本机目录。");
+    const box=$("syncIssues");
+    box.classList.toggle("hidden",!lines.length);
+    box.querySelector("summary").textContent=lines.length>1?"有 "+lines.length+" 项需要留意，展开查看":lines[0]||"";
+    box.querySelector("div").textContent=lines.length>1?lines.join("\n"):"上次核对胶囊清单　"+(a.inventory_at?.replace("T"," ")||"待检查");
+    if(recover){
+      const button=document.createElement("button");
+      button.className="btn text";button.textContent="检查网络并在需要时恢复";
+      button.onclick=safe(async()=>{await rpc("device.restoreWifi");await poll();});
+      box.querySelector("div").append(button);
+    }
+  }
   function renderPower(){
     renderAppleCheck();
     const a=state.auto,c=a.options||{},quick=c.mode==="instant";
@@ -182,7 +217,9 @@
     const conflict=!!a.pairing_conflict&&!state.device?.connected&&!a.phone_until;
     show("pairingConflict",conflict);
     if(conflict)$("autoHint").textContent="胶囊配对冲突，暂停接收新录音。请查看下方的 NotePin S 配对说明。";
+    showSyncIssues(a);
     $("scheduleReport").textContent=a.scheduled?a.message:a.report||"";
+    if(a.inventory_at)$("networkHint").textContent+=" 上次核对胶囊清单 "+a.inventory_at.slice(5,16).replace("T"," ")+"。";
     for(const el of document.querySelectorAll("[data-pref]")){
       const v=c[el.dataset.pref];
       if(v===undefined || (el.type==="time" && el===document.activeElement))continue;
@@ -222,13 +259,15 @@
     const busy = p.active || a.phase === "receiving";
     const visible = busy || waitingWifi || pending || a.transfer_ready || (rows.length && (recent || a.transcribing));
     panel.classList.toggle("hidden", !visible);
-    const canSwitch = !a.phone_until && !a.transcribing && !wifi && !state.wifiStarting &&
+    const recording=a.phase==="recording"||state.device?.is_recording;
+    const canSwitch = !recording && !a.phone_until && !wifi && !state.wifiStarting &&
       (!a.scheduled || p.active) && (!state.activeJobId || p.active);
     $("btnSysWifiSync").disabled = !canSwitch;
     $("switchWifi").disabled = !canSwitch;
     $("switchWifi").textContent = waitingWifi && !busy ? "Wi-Fi 批量快传" : "Wi-Fi 快传";
     show("switchWifi", !wifi && !a.transcribing && (busy || pending || waitingWifi));
-    $("btnSidebarSync").disabled = !!(busy || a.phone_until || a.transcribing || a.scheduled);
+    $("btnSidebarSync").disabled = $("btnSysBleSync").disabled = !!(recording || busy || a.phone_until || a.scheduled);
+    $("btnSidebarSync").title=recording?"正在录音，停录后再接收":"同步胶囊录音";
     $("btnRunBatch").disabled = !!(busy || a.transcribing);
     if (!visible) return;
     const known = p.bytes_total > 0;
@@ -238,13 +277,15 @@
     const speed = p.active && p.speed > 0 && p.stalled < 5 ? p.speed : 0;
     const eta = speed ? Math.ceil((p.bytes_total - done) / speed / 60) : 0;
     let title = wifi ? "Wi-Fi 快传" : busy ? "蓝牙接收" : pending ? "等待补传" : waitingWifi ? "待 Wi-Fi 快传" : "已接收";
-    if (a.transcribing) title = "本机转写中";
+    if (wifi && p.message?.includes("恢复原网络")) title = "正在恢复原网络";
+    else if (a.transcribing && !busy && !pending && !waitingWifi) title = "本机转写中";
     else if (a.phone_until) title = "已暂停接收";
     else if (p.active && row?.state === "verifying") title = "正在本机校验";
     else if (p.active && row?.resume_from > 0 && row?.state === "receiving") title += " · 续传";
     else if (p.active && row?.retrying && row.state === "receiving") title = "蓝牙补传";
     $("transferTitle").textContent = title;
     const detail = [];
+    if(a.transcribing && (busy||pending||waitingWifi))detail.push("同时在本机转写");
     if (known && p.active) {
       detail.push(transferBytes(done)+" / "+transferBytes(p.bytes_total));
       if (p.stalled >= 5) detail.push("已等候 "+p.stalled+" 秒");
@@ -336,7 +377,9 @@
     }
     $("autoSync").checked=$("autoSyncMore").checked=!!a.enabled;
     $("login").checked=!!a.login;
-    $("activity").textContent=(a.enabled||a.scheduled) && ["recording","finishing","transcribing","receiving"].includes(a.phase)?a.message:"";
+    $("activity").textContent=["recording","finishing","receiving","saving"].includes(a.phase)?a.message:
+      a.transcribing?"本机转写中":a.local_pending?"等待本机处理":"";
+    $("devMetaText").title=(a.updated_at?"更新于 "+a.updated_at.replace("T"," "):"");
     $("btnRunBatch").disabled=!!a.transcribing;
     $("btnSidebarSync").disabled=!!a.phone_until||a.scheduled||!!a.transcribing||a.phase==="receiving";
     renderDeviceSettings();showOrganization();renderTransfer(d.sync_progress);
@@ -350,9 +393,16 @@
     findButton.disabled=!d.connected||find==null||a.scheduled||!!a.phone_until;
     findButton.textContent=!d.connected?"连接后管理 Apple 查找":find?"关闭 Apple 查找":"开启 Apple 查找";
     const paired=d.serial_tail ? "尾号 "+d.serial_tail : "未配对";
+    const since=sec=>new Date(sec*1000).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"});
+    const lastFile=a.recent?.at(-1);
+    const elapsed=lastFile?.transfer_seconds;
     $("systemDeviceDetail").innerHTML=kv([
       ["配对设备",paired],["蓝牙",d.connected ? (d.is_recording?"录音中":"已连接"):"未连接"],
       ["设备电量",d.connected && d.battery!=null?d.battery+"%":last?last.battery+"% · "+when:"暂无数据"],
+      ...(d.connected && a.connected_since?[["本次连接",since(a.connected_since)+" 起 · 本次启动后连接 "+a.connections+" 次"]]:[]),
+      ...(d.connected && a.recording_since?[["检测到录音",since(a.recording_since)+" · 监听停录通知"]]:[]),
+      ...(lastFile?[["上次接收",transferBytes(lastFile.size)+(elapsed?" · 传输 "+Number(elapsed).toFixed(1)+" 秒 · 校验 "+Number(lastFile.verification_seconds||0).toFixed(2)+" 秒":"")],
+        ["上次接收结果",({too_short:"过短，未导入",imported:"已导入本机",verified:"已校验，等待本机处理",user_deleted:"已删除"})[lastFile.result]||"请检查本机副本"]]:[]),
       ["固件版本",d.firmware_version || "暂无数据"],
       ["胶囊的查找开关",find==null?"连接后读取":(find?"已开启":"已关闭")+(d.connected?"":" · 上次读取")],
       ["Apple 账户绑定","请在「查找 → 物品」确认"],
@@ -410,7 +460,14 @@
     $("period").value="all"; show("filterOptions",false); $("moreFilter").setAttribute("aria-expanded","false");
     renderOverview();
   }
-  function filtered(q){
+  function excerptOf(x,q,hits=state.matches){
+    return hits?.[x.episode_filename]||x.search_text||"";
+  }
+  async function transcriptMatches(q){
+    if(!q||!state.remoteSearch)return {};
+    return rpc("recordings.search",{query:q});
+  }
+  function filtered(q,hits=state.matches){
     const source=$("source").value, filter=$("status").value, period=$("period").value;
     const custom=period==="custom";
     const from=custom?$("fromDate").value:period==="all"?"":localDate(1-Number(period));
@@ -420,7 +477,7 @@
       if((from && x.date<from)||(to && x.date>to))return false;
       if(filter && !({attention:needsReview(x),pending:["pending","in_progress","failed"].includes(x.transcribe_status),done:x.transcribe_status==="done"&&x.turns_count,
         todo:x.turns_count&&!x.has_summary, linked:hasLinks(x),unlinked:!hasLinks(x),kept:stored(x)==="已留存"})[filter])return false;
-      return !q||[x.title,x.summary,x.note,x.search_text,...(x.speakers||[])].some(v=>v?.toLowerCase().includes(q));
+      return !q||[x.title,x.summary,x.note,excerptOf(x,q,hits),...(x.speakers||[])].some(v=>v?.toLowerCase().includes(q));
     });
   }
   function renderOverview(force=false){
@@ -445,9 +502,17 @@
       return;
     }
     let day="";
-    box.innerHTML=list.map(x=>{
-      const idx=x.search_text?.toLowerCase().indexOf(q)??-1;
-      const excerpt=q&&idx>=0 ? (idx>10?"…":"")+x.search_text.slice(Math.max(0,idx-10),idx+38) : "";
+    const selectedIndex=list.findIndex(x=>keyOf(x)===state.selected);
+    let cursor=Math.floor(Math.max(0,selectedIndex)/80)*80;
+    let end=cursor;
+    function more(){
+      const batch=list.slice(end,end+80);
+      end+=batch.length;
+      box.querySelector("[data-more]")?.remove();
+      box.insertAdjacentHTML("beforeend",batch.map(x=>{
+      const text=q?excerptOf(x,q):"";
+      const idx=text.toLowerCase().indexOf(q);
+      const excerpt=q&&idx>=0 ? (idx>10?"…":"")+text.slice(Math.max(0,idx-10),idx+q.length+38) : "";
       const head=day!==x.date?`<div class="day">${esc(dateLabel(x.date))}</div>`:"";
       day=x.date;
       const canDelete=!!x.raw_audio_exists&&(x.episode_filename||x.item_type==="processed_audio_only"&&["skipped","failed"].includes(x.transcribe_status));
@@ -458,7 +523,21 @@
           <span>${esc(x.wall_start.slice(11,16))}</span>${lengthOf(x)?`<span>${fmtSec(lengthOf(x))}</span>`:""}
           <span class="right">${hasLinks(x)?icon("link"):""}${status(x)}</span>
         </div></button>${canDelete?`<button class="recordDelete" data-erase="${esc(keyOf(x))}" aria-label="删除整份原音 · ${esc(x.title)}" title="删除整份原音">${icon("trash")}</button>`:""}</div>`;
-    }).join("");
+      }).join(""));
+      if(end<list.length){
+        box.insertAdjacentHTML("beforeend",'<button class="btn text" data-more>显示更多会话</button>');
+        box.querySelector("[data-more]").onclick=more;
+      }
+    }
+    box.innerHTML="";
+    if(cursor){
+      const before=document.createElement("button");
+      before.className="btn text";before.textContent="显示之前的会话";
+      before.onclick=()=>{state.selected=keyOf(list[cursor-1]);renderOverview(true);};
+      box.append(before);
+    }
+    more();
+    box.onscroll=()=>{if(end<list.length && box.scrollTop+box.clientHeight+120>box.scrollHeight)more();};
     if(old!==state.selected||oldQuery!==q||force===true)openSession(state.selected,old!==state.selected||oldQuery!==q);
     if(old!==state.selected||oldQuery!==q)box.scrollTop=0;
   }
@@ -491,6 +570,21 @@
   }
 
 
+  function jumpTurn(index){
+    $("modal").close();
+    $("textTab").click();
+    const row=$("readerTurnsList").children[index];
+    if(row){row.scrollIntoView({block:"center"});row.classList.add("cited");}
+  }
+  function locateQuote(x,quote){
+    const matches=x.turns.map((t,i)=>({t,i})).filter(({t})=>quote&&t.text.includes(quote));
+    if(matches.length===1)return jumpTurn(matches[0].i);
+    if(!matches.length){
+      $("modal").close();$("textTab").click();
+      toast("逐字稿中未找到这句原话，请核对正文。");return;
+    }
+    modal("请选择原话所在的位置",matches.map(({t,i})=>`<button type="button" class="linked" data-jump-turn="${i}" data-episode="${esc(x.episode_filename)}"><span>${esc(t.wall_time)} · 第 ${i+1} 段 · ${esc(t.speaker)}<br>${mark(x.turns.slice(Math.max(i-1,0),i+2).map(v=>v.text).join(" "),quote)}</span></button>`).join(""));
+  }
   function renderReaderMain(){
     const x=state.currentEpisode;
     if(!x)return;
@@ -546,7 +640,7 @@
     $("linkTab").classList.toggle("current",tab==="links");
     box.scrollTop=0;
     if(tab==="links"){
-      box.innerHTML=`${progressPanel(x,true)}${(x.insights||[]).map(k=>`<div class="summary"><h3>${esc(k.situation)}</h3><p>${esc(k.lesson)} ${esc(k.boundary)}</p><button class="btn text" data-original="${esc(k.time)}">查看原话 · ${esc(k.time)}</button><small>${esc(k.quote)}</small></div>`).join("")}<div class="rowHeading"><h3>个人心得</h3><button id="editNote" class="btn text">${x.note?"编辑":"添加"}</button></div>
+      box.innerHTML=`${progressPanel(x,true)}${(x.insights||[]).map((k,i)=>`<div class="summary"><h3>${esc(k.situation)}</h3><p>${esc(k.lesson)} ${esc(k.boundary)}</p><button class="btn text" data-original="${i}">查看原话 · ${esc(k.time)}</button><small>${esc(k.quote)}</small></div>`).join("")}<div class="rowHeading"><h3>个人心得</h3><button id="editNote" class="btn text">${x.note?"编辑":"添加"}</button></div>
         <div class="prose">${x.note?mark(x.note,q):"还没有记录心得。"}</div>
         <div class="rowHeading"><h3>知识库</h3><button class="btn text" id="associate">${icon("link")}管理关联</button></div>
         ${state.docs.filter(d=>x.links[d.key]).map(d=>`<button class="linked" data-doc="${esc(d.key)}"><span>${esc(d.title)}</span><small>${esc(d.kind)} · ${esc(x.links[d.key])}</small>${icon("arrow")}</button>`).join("")||'<p>可以关联已有的隐性知识、会议纪要或专题。</p>'}`;
@@ -960,26 +1054,46 @@
   function searchSessions(){
     const dialog=$("searchWindow"),input=$("searchPhrase"),box=$("hits");
     input.value=$("overviewSearch").value;
-    let index=0,results=[];
+    let index=0,results=[],ticket=0,rendered=0,hits={},pendingEnter=false;
     function highlight(){
-      const list=box.querySelectorAll("button");
+      if(index>=rendered && rendered<results.length)moreHits();
+      const list=box.querySelectorAll("[data-hit]");
       list.forEach((b,i)=>b.classList.toggle("activeHit",i===index));
       list[index]?.scrollIntoView({block:"nearest"});
     }
-    function render(){
-      const q=input.value.trim().toLowerCase();
-      index=0;results=filtered(q);
-      $("searchHint").textContent=(q?"匹配的会话":"最近的会话")+"　·　"+(state.category||"全部分类")+"　·　"+$("periodLabel").textContent;
-      box.innerHTML=results.map((x,i)=>{
-        const field=[x.search_text,x.summary,x.note,x.speakers?.join("　")].find(s=>s&&q&&s.toLowerCase().includes(q))||x.summary||x.excerpt||"";
+    async function render(){
+      const q=input.value.trim().toLowerCase(), request=++ticket;
+      index=0;results=[];rendered=0;pendingEnter=false;
+      try{
+        const found=await transcriptMatches(q);
+        if(request!==ticket||!dialog.open)return;
+        hits=found;
+      }catch(e){
+        if(request===ticket)box.textContent="查询失败，请重新输入关键词。";
+        return;
+      }
+      results=filtered(q,hits);
+      $("searchHint").textContent=(q?"匹配 "+results.length+" 场":"最近的会话")+"　·　"+(state.category||"全部分类")+"　·　"+$("periodLabel").textContent;
+      box.innerHTML=results.length?"":'<div class="empty-state">没有符合条件的会话，可以修改关键词或清除筛选。</div>';
+      moreHits();box.scrollTop=0;highlight();
+      if(pendingEnter)go(0);
+    }
+    function moreHits(){
+      const q=input.value.trim().toLowerCase(),start=rendered;
+      const batch=results.slice(start,start+60);
+      rendered+=batch.length;
+      box.insertAdjacentHTML("beforeend",batch.map((x,n)=>{
+        const i=start+n;
+        const field=[excerptOf(x,q,hits),x.summary,x.note,x.speakers?.join("　")].find(s=>s&&q&&s.toLowerCase().includes(q))||x.summary||x.excerpt||"";
         const j=Math.max(0,field.toLowerCase().indexOf(q));
         return `<button data-hit="${i}"><div class="flex"><strong>${mark(x.title,q)}</strong><small class="right">${esc(x.wall_start.slice(0,16))}</small></div>
           <div class="snippet">${j>24?"…":""}${mark(field.slice(Math.max(0,j-24),j+76),q)}</div></button>`;
-      }).join("")||'<div class="empty-state">没有符合条件的会话，可以修改关键词或清除筛选。</div>';
-      box.scrollTop=0;highlight();
+      }).join(""));
     }
+    box.onscroll=()=>{if(rendered<results.length && box.scrollTop+box.clientHeight+120>box.scrollHeight)moreHits();};
     function go(i){
-      if(!results[i])return;
+      if(!results[i]){pendingEnter=true;return;}
+      state.matches=hits;
       $("overviewSearch").value=input.value.trim();state.selected=keyOf(results[i]);state.detailTab="turns";
       dialog.close();renderOverview(true);
       document.querySelector(".record.selected")?.scrollIntoView({block:"nearest"});
@@ -1207,15 +1321,14 @@
       },"取消关联");
       if(d.reviewName!=null)reviewName(x);
       if(d.reviewQuote!=null)modal("核对引文",`<p>这些内容没有写入知识页。请对照逐字稿核实，也可重新授权本场整理。</p>
-        ${(x.progress.unverified||[]).map(q=>`<p class="reviewDiff">${esc(q)}</p>`).join("")}
+        ${(x.progress.unverified||[]).map((q,i)=>`<p class="reviewDiff">${esc(q)} <button type="button" class="btn text" data-find-quote="${i}">查看上下文</button></p>`).join("")}
         <button class="btn text" type="button" data-once>重新整理本场</button>`,async()=>{
           await rpc("organizer.dismissQuote",{episode_filename:x.episode_filename,signature:x.signature});await reloadLibrary();
         },"忽略未核实的引文");
       if(d.once!=null||d.republish!=null)organizeOnce(x,d.republish!=null);
-      if(d.original){
-        const i=x.turns.findIndex(t=>t.wall_time===d.original);
-        if(i>=0){$("textTab").click();const row=$("readerTurnsList").children[i];row.scrollIntoView({block:"center"});row.classList.add("cited");}
-      }
+      if(d.original!=null)locateQuote(x,x.insights[Number(d.original)]?.quote);
+      if(d.findQuote!=null)locateQuote(x,x.progress.unverified[Number(d.findQuote)]);
+      if(d.jumpTurn!=null && x.episode_filename===d.episode)jumpTurn(Number(d.jumpTurn));
       if(d.erase)await eraseRecording(d.erase);
       if(d.record)await openSession(d.record);
       if(d.doc){
@@ -1247,8 +1360,10 @@
   async function reloadLibrary(data){
     const a=data||await rpc("recordings.list");
     show("cleanupNotice",!!a.summary?.cleanup_pending);
-    state.recordings=a.items;state.docs=a.documents;
-    renderOverview(true);renderDocs();
+    state.recordings=a.items;state.docs=a.documents;state.remoteSearch=!!a.transcript_search;
+    const q=$("overviewSearch").value.trim().toLowerCase();
+    if(q){const hits=await transcriptMatches(q);if(q===$("overviewSearch").value.trim().toLowerCase())state.matches=hits;}
+    renderOverview(true);if(state.activeTab==="knowledge")renderDocs();
   }
   async function reloadAll(notify){
     try {

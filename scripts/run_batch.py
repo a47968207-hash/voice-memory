@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import glossary
 import speaker_profile
+from recording_integrity import require_space
 import obsidian_sync
 import sync_openpin
 import sync_schedule
@@ -1808,6 +1809,14 @@ def _collect_pending_intranet_dates() -> List[str]:
     return sorted(dates)
 
 
+def _read_source(sync, **options):
+    """单个来源暂时不可用时，继续处理其他来源与已接收的录音。"""
+    try:
+        return sync(**options)
+    except OSError as exc:
+        return {"status": "storage_low" if exc.errno == 28 else "error", "imported": []}
+
+
 def run_pipeline(
     force: bool = False,
     latest_only: bool = False,
@@ -1821,8 +1830,8 @@ def run_pipeline(
         state_path = VAULT_ROOT / "config" / "state.json"
 
         # 1. 先从本机苹果语音备忘录与本机 NotePin S 直连目录同步新录音（APFS 零双倍占盘克隆），随后安全重读最新 state.json
-        vm_res = {"status": "skipped"} if notepin_only or retry_uid else sync_voice_memos.sync_new_voice_memos(latest_only=latest_only, settings=settings)
-        op_res = {"status": "skipped"} if retry_uid else sync_openpin.sync_new_openpin_recordings(latest_only=latest_only, settings=settings, verified_only=notepin_only)
+        vm_res = {"status": "skipped"} if notepin_only or retry_uid else _read_source(sync_voice_memos.sync_new_voice_memos, latest_only=latest_only, settings=settings)
+        op_res = {"status": "skipped"} if retry_uid else _read_source(sync_openpin.sync_new_openpin_recordings, latest_only=latest_only, settings=settings, verified_only=notepin_only)
         state = _safe_read_state(state_path)
         processed_map: Dict[str, Any] = state.setdefault("processed_files", {})
 
@@ -2013,6 +2022,7 @@ def run_pipeline(
                 else:
                     arch_folder = VAULT_ROOT / "archive_audio" / rec_date
                     arch_folder.mkdir(parents=True, exist_ok=True)
+                    require_space(arch_folder, audio_path.stat().st_size)
                     unique_prefix = f"{rec_start.strftime('%H%M%S')}_{f_hash[:8]}_"
                     arch_name = audio_path.name if audio_path.name.startswith(unique_prefix) else f"{unique_prefix}{audio_path.name}"
                     archived_audio = arch_folder / arch_name

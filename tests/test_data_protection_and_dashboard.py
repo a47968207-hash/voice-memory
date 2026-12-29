@@ -381,7 +381,7 @@ class DataProtectionAndDashboardTest(unittest.TestCase):
             encoding="utf-8",
         )
         (self.notepin_dir / "recordings" / f"{sid}.complete.json").write_text(
-            json.dumps({"verified": True, "duration_sec": 18.4}),
+            json.dumps({"verified": True, "duration_sec": 18.4, "bytes": ogg.stat().st_size}),
             encoding="utf-8",
         )
         imp = sync_openpin.sync_new_openpin_recordings(settings=self.settings)

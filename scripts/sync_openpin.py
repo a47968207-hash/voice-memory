@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from audio_history import was_deleted
+from recording_integrity import receipt, require_space
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
 VAULT_ROOT = Path(os.environ.get("VOICE_MEMORY_HOME", Path(__file__).resolve().parent.parent))
@@ -224,18 +225,12 @@ def _extract_transcript_sidecar_info(data_dir: Path, sid: str) -> Tuple[str, Lis
 def _read_builtin_driver_sidecars(rdir: Path, sid: str) -> Dict[str, Any]:
     """读取内置 NotePin S 驱动落盘的 <sid>.metadata.json 与 <sid>.complete.json。"""
     info: Dict[str, Any] = {"driver_verified": False}
-    comp_p = rdir / f"{sid}.complete.json"
-    if comp_p.exists():
-        try:
-            cobj = json.loads(comp_p.read_text(encoding="utf-8"))
-            if (isinstance(cobj, dict) and cobj.get("verified") is True
-                    and str(cobj.get("session_id", sid)) == sid
-                    and ("bytes" not in cobj or cobj["bytes"] == (rdir / f"{sid}.ogg").stat().st_size)):
-                info["driver_verified"] = True
-                if isinstance(cobj.get("duration_sec"), (int, float)):
-                    info["verified_duration_sec"] = float(cobj["duration_sec"])
-        except Exception:
-            pass
+    cobj = receipt(rdir, sid)
+    if cobj:
+        info["driver_verified"] = True
+        info["digest"] = cobj.get("sha256")
+        if isinstance(cobj.get("duration_sec"), (int, float)):
+            info["verified_duration_sec"] = float(cobj["duration_sec"])
     meta_p = rdir / f"{sid}.metadata.json"
     if meta_p.exists():
         try:
@@ -355,7 +350,8 @@ def discover_openpin_recordings(
                 "tags": tags,
                 "pins_sec": merged_pins,
                 "driver": drv_info.get("driver") or ("builtin_notepin" if kind == "builtin_notepin" else "legacy_openpin"),
-                "driver_verified": bool(drv_info.get("driver_verified")),
+                "digest": drv_info.get("digest") if kind == "builtin_notepin" else None,
+                "driver_verified": bool(kind == "builtin_notepin" and drv_info.get("driver_verified")),
                 "verified_duration_sec": drv_info.get("verified_duration_sec"),
                 "device_serial_tail": drv_info.get("device_serial_tail", ""),
                 "transfer_mode": drv_info.get("transfer_mode", ""),
@@ -378,6 +374,16 @@ def _merge_openpin_state(
     if STATE_PATH.exists() and STATE_PATH.stat().st_size > 0:
         shutil.copy2(STATE_PATH, STATE_PATH.with_suffix(".json.bak"))
     _atomic_write_json(STATE_PATH, latest)
+
+
+def already_imported(synced, sid, filename, digest):
+    """同编号的兼容来源和另一台设备的不同原音不会覆盖本次导入。"""
+    if sid not in synced and filename not in synced:
+        return False
+    previous = synced.get(sid, synced.get(filename))
+    if not digest or not isinstance(previous, dict) or previous.get("skipped") == "user_deleted":
+        return True
+    return previous.get("digest") == digest or digest in previous.get("previous_digests", [])
 
 
 def sync_new_openpin_recordings(
@@ -442,7 +448,7 @@ def sync_new_openpin_recordings(
         if verified_only and not it.get("driver_verified"):
             continue
         sid = it["sid"]
-        if sid in synced_map or it["filename"] in synced_map:
+        if already_imported(synced_map, sid, it["filename"], it.get("digest")):
             continue
         if it["start_ts"] < cutoff_ts:
             continue
@@ -460,7 +466,7 @@ def sync_new_openpin_recordings(
             actual_dur = _probe_audio_duration(f_p)
         if actual_dur is None or actual_dur < min_dur:
             if actual_dur is not None and actual_dur < min_dur and (is_verified or (now_ts - f_stat.st_mtime) > 60):
-                skipped_short[sid] = {"skipped": "too_short", "filename": f_p.name}
+                skipped_short[sid] = {"skipped": "too_short", "filename": f_p.name, "digest": it.get("digest")}
             else:
                 skipped_inflight += 1
             continue
@@ -485,11 +491,15 @@ def sync_new_openpin_recordings(
             continue
         start_dt = dt.datetime.fromtimestamp(it["start_ts"], tz=SH_TZ)
         safe_sid = re.sub(r"[^A-Za-z0-9_-]+", "", sid)[-10:] or "pin"
+        previous = synced_map.get(sid, {})
+        if it.get("digest") and (sid in synced_map or it["filename"] in synced_map):
+            safe_sid += "_" + it["digest"][:12]
         title_part = f"_{it['custom_title']}" if it.get("custom_title") else ""
         dst_name = f"{start_dt.strftime('%Y-%m-%d_%H-%M-%S')}_pin_{safe_sid}{title_part}{src_p.suffix.lower()}"
         dst_audio = INBOX_DIR / dst_name
         tmp_audio = INBOX_DIR / f".{dst_name}.part"
 
+        require_space(tmp_audio.parent, src_p.stat().st_size, 2)
         copy_mode = _clone_or_copy(src_p, tmp_audio)
         os.replace(tmp_audio, dst_audio)
 
@@ -513,7 +523,11 @@ def sync_new_openpin_recordings(
             json.dumps(meta_obj, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        previous_digests = set(previous.get("previous_digests", [])) if isinstance(previous, dict) else set()
+        if isinstance(previous, dict) and previous.get("digest"):
+            previous_digests.add(previous["digest"])
         newly_synced[sid] = {
+            "digest": it.get("digest"), "previous_digests": sorted(previous_digests),
             "filename": dst_audio.name,
             "original_filename": src_p.name,
             "start_time": it["start_iso"],

@@ -17,6 +17,8 @@ from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import inspect
+from functools import lru_cache
+from recording_integrity import enough_space, fingerprint, receipt, stamp, device_id
 import json
 import logging
 import os
@@ -955,6 +957,7 @@ def finalize_verified_recording(
     serial_tail_str: str,
     keep_encrypted: bool = False,
     expected_duration: Optional[float] = None,
+    serial=None,
 ) -> Dict[str, Any]:
     """Decrypt in staging/, verify full-stream FFmpeg decode, and atomically commit to recordings/."""
     staging_dir = get_staging_dir()
@@ -1036,6 +1039,8 @@ def finalize_verified_recording(
         "duration_sec": verified_dur,
         "bytes": final_ogg.stat().st_size,
         "completed_at": now_iso,
+        "sha256": fingerprint(final_ogg),
+        "device_id": device_id(serial or _device_state.get("serial_number")),
     }
     _atomic_write_json_0600(rec_dir / f"{sid}.metadata.json", meta_payload)
     _atomic_write_json_0600(rec_dir / f"{sid}.complete.json", complete_payload)
@@ -1053,26 +1058,24 @@ def finalize_verified_recording(
     }
 
 
-def _existing_local_ogg_paths(sid: int) -> Optional[Path]:
-    cand_dirs = [
-        get_recordings_dir(),
-        Path.home() / "Library/Application Support/Plaud V2/recordings",
-    ]
-    for d in cand_dirs:
-        p = d / f"{sid}.ogg"
-        if not p.is_file() or p.is_symlink() or p.stat().st_size <= 256:
-            continue
-        if d == cand_dirs[0]:
-            try:
-                receipt = json.loads((d / f"{sid}.complete.json").read_text())
-                if (not isinstance(receipt, dict) or receipt.get("verified") is not True
-                        or str(receipt.get("session_id", sid)) != str(sid)
-                        or receipt.get("bytes", p.stat().st_size) != p.stat().st_size):
-                    continue
-            except (OSError, ValueError):
-                continue
-        return p
-    return None
+@lru_cache(maxsize=256)
+def _valid_legacy(path, signature, duration):
+    ok, actual, _ = verify_decoded_ogg(path)
+    return ok and actual == duration and stamp(path) == signature
+
+
+def _existing_local_ogg_paths(sid: int, size=None, serial=None) -> Optional[Path]:
+    directory = get_recordings_dir()
+    audio = directory / f"{sid}.ogg"
+    sn = serial if serial is not None else _device_state.get("serial_number")
+    record = receipt(directory, sid, size, serial_tail(sn) if sn and size else "",
+                     device_id(sn) if size else "")
+    if not record or record["bytes"] <= 256:
+        return None
+    if size is not None and not record.get("sha256"):
+        if not _valid_legacy(audio, stamp(audio), record["duration_sec"]):
+            return None
+    return audio
 
 
 def _ble_integrity_error(sid: int, size: int, received: int, meta: dict) -> Optional[str]:
@@ -1299,7 +1302,7 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False,
             continue
         if stable_files is not None and stable_files.get(sid) != int(f["size"]):
             continue
-        existing = _existing_local_ogg_paths(sid)
+        existing = _existing_local_ogg_paths(sid, int(f["size"]))
         if existing is not None:
             results.append(
                 {
@@ -1335,7 +1338,16 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False,
 
         sid = int(f["session_id"])
         fsize = int(f["size"])
-        if stable_files is not None and await _active_recording_async():
+        if not enough_space(get_staging_dir(), fsize, 5):
+            results.append({"session_id": sid, "status": "storage_low", "reason": "storage_low"})
+            continue
+        try:
+            recording = await _active_recording_async()
+        except (ConnectionError, TimeoutError):
+            recording = None
+        if recording != 0:
+            results.append({"session_id": sid, "status": "deferred",
+                            "reason": "recording" if recording else "unknown_state"})
             break
         if not _device_state.get("connected") or not _device_state.get("client"):
             break
@@ -1357,8 +1369,11 @@ async def _sync_ble_files_async(auto_delete_from_device: bool = False,
                 deleted_from_device.append(sid)
 
     new_cnt = sum(1 for r in results if r.get("status") == "new")
+    blocked = next((r["reason"] for r in results if r.get("status") in ("deferred", "storage_low")), "")
     return {
-        "ok": True,
+        "ok": not blocked,
+        "error": {"recording": "录音中，请在停录后接收", "unknown_state": "无法确认录音状态，已暂停接收",
+                  "storage_low": "本机空间不足，原音和进度已保留"}.get(blocked, ""),
         "aborted": aborted,
         "downloaded_count": new_cnt,
         "files": results,
@@ -1475,11 +1490,11 @@ def list_notepin_files() -> Dict[str, Any]:
             out.append(
                 {
                     **r,
-                    "already_on_mac": _existing_local_ogg_paths(sid) is not None,
+                    "already_on_mac": str(sid) not in deleted_ids and _existing_local_ogg_paths(sid, int(r["size"])) is not None,
                     "excluded": str(sid) in deleted_ids,
                 }
             )
-        return {"ok": True, "files": out}
+        return {"ok": True, "files": out, "device": device_id(_device_state.get("serial_number"))}
 
     return _run_async(_go(), timeout=90.0)
 

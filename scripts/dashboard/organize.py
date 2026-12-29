@@ -128,15 +128,28 @@ def _insight_title(raw):
     return f"{subject}｜{action}"
 
 
-def verify(insights, turns):
+def matches(quote, turns):
+    return [i for i, t in enumerate(turns) if quote and quote in t["text"]]
+
+
+def unambiguous(items, turns):
+    return all(len(matches(k["quote"], turns)) == 1 for k in items)
+
+
+def verify(insights, turns, meta=None, episode=""):
     kept = []
     for raw in insights[:3]:
         try:
             citation = _check_text(raw.get("quote"), 160)
-            found = next((t for t in turns if citation in t["text"]), None)
-            if len(citation) < 8 or not found or any(k["quote"] == citation for k in kept):
+            hits = matches(citation, turns)
+            if len(citation) < 8 or len(hits) != 1 or any(k["quote"] == citation for k in kept):
                 continue
-            kept.append({"title": _insight_title(raw),
+            index = hits[0]
+            found = turns[index]
+            ranges = (meta or {}).get("turn_audio_ranges") or []
+            kept.append({"title": _insight_title(raw), "turn_index": index,
+                         "episode": episode, "version": library.version({"turns": turns}),
+                         "range": ranges[index] if len(ranges) == len(turns) else None,
                          "situation": _check_text(raw["situation"]), "lesson": _check_text(raw["lesson"]),
                          "boundary": _check_text(raw.get("boundary", ""), required=False),
                          "quote": citation, "time": found["wall_time"]})
@@ -323,9 +336,7 @@ class Organizer:
                     if not self.config()["knowledge"]:
                         raise ValueError("请先开启隐性知识写入")
                     agent = library.load(self.root).get(path.name, {}).get("agent", {})
-                    if not agent.get("insights") or not all(
-                        any(k["quote"] in t["text"] for t in turns) for k in agent["insights"]
-                    ):
+                    if not agent.get("insights") or not unambiguous(agent["insights"], turns):
                         raise ValueError("请先核对原话")
                     job.update(saved=True, result=agent, publish_only=True, hash=signature)
                 else:
@@ -356,7 +367,7 @@ class Organizer:
                 return
             result = parts[0] if len(parts) == 1 else ask({"summaries": parts}, self.config()["model"])
             candidates = result["insights"]
-            verified = verify(candidates, turns)
+            verified = verify(candidates, turns, meta, path.name)
             job["citations"] = ("none" if not candidates else
                                 "verified" if len(verified) == len(candidates) else "review")
             job["unverified"] = [item["quote"][:160] for item in candidates if isinstance(item, dict)
@@ -392,7 +403,7 @@ class Organizer:
                     raise OSError("等待语音笔记同步")
             job["daily"] = True
             run_batch._atomic_write_json(self.jobs, jobs)
-        if not all(any(k["quote"] in t["text"] for t in turns) for k in result["insights"]):
+        if not unambiguous(result["insights"], turns):
             job.update(knowledge="review", citations="review", done=False)
             job.pop("publish_only", None)
             return
@@ -446,7 +457,7 @@ class Organizer:
                             agent = entry.get("agent", {})
                             if not agent.get("insights") or entry.get("speaker_review"):
                                 continue
-                            if not all(any(k["quote"] in t["text"] for t in turns) for k in agent["insights"]):
+                            if not unambiguous(agent["insights"], turns):
                                 job.update(knowledge="review", citations="review", done=True)
                                 job.pop("publish_only", None)
                                 run_batch._atomic_write_json(self.jobs, jobs)

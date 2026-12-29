@@ -260,7 +260,25 @@ def _episode_display_title(meta: Dict[str, Any], stem: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_transcripts = {}
+
+
+def search_transcripts(query):
+    """仅返回命中处上下文。索引与当前列表一起重建，不生成逐字稿副本文件。"""
+    q = str(query or "").strip().lower()
+    if not q:
+        return {}
+    hits = {}
+    for name, (original, lower) in _transcripts.items():
+        pos = lower.find(q)
+        if pos >= 0:
+            hits[name] = original[max(0, pos - 24):pos + len(q) + 60]
+    return hits
+
+
 def api_recordings_list() -> Dict[str, Any]:
+    global _transcripts
+    transcripts = {}
     settings = _load_settings()
     state = run_batch._safe_read_state(STATE_PATH)
     obs_root, obs_ledger = _load_obsidian_ledger(settings)
@@ -328,6 +346,9 @@ def api_recordings_list() -> Dict[str, Any]:
             if job.get("knowledge") == "written" and (
                     f"<!-- voice-memory:{run_batch.recording_id(epf.name)} -->" not in pages.get(job.get("page"), "")):
                 progress["knowledge"] = "missing"
+            if not (processed_map.get(auid, {}).get("user_deleted") or sessions.get(epf.name, {}).get("audio_deleted")):
+                text = "\n".join(t["text"] for t in turns)
+                transcripts[epf.name] = (text, text.lower())
             preview_txt = " / ".join(f"{t['speaker']}：{t['text'][:42]}" for t in turns[:2])
 
             items.append(
@@ -338,7 +359,6 @@ def api_recordings_list() -> Dict[str, Any]:
                     "id": str(meta.get("episode_id") or epf.stem),
                     "episode_filename": epf.name,
                     **library.describe({**meta, "tier": tier}, turns, sessions.get(epf.name, {}), name_groups),
-                    "search_text": "\n".join(t["text"] for t in turns),
                     "date": date_s,
                     "wall_start": str(meta.get("wall_start") or ""),
                     "wall_end": str(meta.get("wall_end") or ""),
@@ -545,6 +565,7 @@ def api_recordings_list() -> Dict[str, Any]:
             )
 
     library.connect(items, documents)
+    _transcripts = transcripts
     items.sort(key=lambda x: (x.get("wall_start") or x.get("date") or ""), reverse=True)
     pending_cnt = sum(1 for x in items if x["transcribe_status"] in ("pending", "in_progress", "failed"))
     episode_cnt = sum(1 for x in items if x["item_type"] == "episode")
@@ -557,6 +578,7 @@ def api_recordings_list() -> Dict[str, Any]:
             "pending_count": pending_cnt, "archive_differences": mismatches,
             "tier_counts": tier_counts,
         },
+        "transcript_search": True,
         "items": items,
         "documents": documents,
     }
@@ -1903,10 +1925,24 @@ def _live_transfer():
     return ble
 
 
+def _wifi_note(phase, message, **detail):
+    # 只保存阶段、时间和固定文案，避免把本机地址和配对信息写入日志。
+    try:
+        run_batch._atomic_write_json(VAULT_ROOT / "config/wifi_status.json", {
+            "at": _now_iso(), "phase": phase, "message": message, **detail})
+    except OSError:
+        pass
+
+
 def _ui_device(refresh=False):
     if refresh or not _cached_device:
         _cached_device.update(get_driver_status(live_probe=False))
-    return {**_cached_device, **autosync.driver.connection_status(), "sync_progress": _live_transfer()}
+    try:
+        previous = run_batch._safe_read_state(VAULT_ROOT / "config/wifi_status.json")
+    except (OSError, RuntimeError):
+        previous = {}
+    return {**_cached_device, **autosync.driver.connection_status(), "sync_progress": _live_transfer(),
+            "last_wifi": previous, "restore_pending": (wifi_transfer.get_notepin_dir() / "wifi_restore.json").exists()}
 
 
 def _manual_result(res):
@@ -1927,6 +1963,8 @@ _start_guard = threading.Lock()
 def api_device_sync_start(mode: str = "ble", return_ssid: str = "") -> Dict[str, Any]:
     if mode not in ("ble", "wifi_manual"):
         raise ValueError("同步模式仅支持 ble 或 wifi_manual")
+    if _auto.phase == "recording" or autosync.driver.connection_status().get("is_recording"):
+        raise RuntimeError("胶囊正在录音，请等待停录后接收")
     wifi = mode == "wifi_manual"
     if wifi:
         # Refuse an unknown return network before touching the active Bluetooth transfer.
@@ -1934,7 +1972,7 @@ def api_device_sync_start(mode: str = "ble", return_ssid: str = "") -> Dict[str,
     with _start_guard:
         live = _live_transfer()
         switching = wifi and live.get("active") and live.get("mode") == "ble"
-        if _auto.in_batch or _auto.phone_until or (not switching and (
+        if _auto.phone_until or (not switching and (
                 _auto.phase == "receiving" or _auto.scheduled or _busy() or live.get("active"))):
             raise RuntimeError("已有任务正在处理，请稍后再试")
         kind = "notepin_wifi_sync" if wifi else "notepin_ble_sync"
@@ -1944,16 +1982,46 @@ def api_device_sync_start(mode: str = "ble", return_ssid: str = "") -> Dict[str,
             abort_ble_sync()
 
     def _worker():
+        stage = "检查录音状态"
+        failure = ""
+        def progress(msg, pct):
+            nonlocal stage
+            _update_job(jid, message=msg, percent=pct)
+            stages = {5:"查找胶囊", 6:"再次查找胶囊", 7:"蓝牙连接", 10:"核对设备状态",
+                      15:"启动热点", 25:"连接热点", 35:"接收录音", 99:"恢复网络"}
+            if pct in stages and msg.startswith(("正在", "已连接胶囊", "蓝牙连接未建立")):
+                stage = stages[pct]
+                _wifi_note("running", stage, percent=pct)
         try:
+            if wifi:
+                _wifi_note("running", stage)
             with _auto.radio:
+                if autosync.driver.connection_status().get("connected") and autosync.driver.active_recording() != 0:
+                    raise RuntimeError("等待录音结束并确认胶囊状态")
                 if wifi:
                     res = sync_notepin_wifi_manual(
-                        on_progress=lambda msg, pct: _update_job(jid, message=msg, percent=pct),
+                        on_progress=progress,
                         on_bytes=lambda info: _update_job(jid, transfer=info), return_ssid=return_ssid)
+                    failure = res.get("error", "")
+                    if res.get("ok"):
+                        stage = "核对本机副本"
+                        queued = set(run_batch._safe_read_state(_auto.queue).get("wifi", {}))
+                        delivered = {str(x["session_id"]) for x in res.get("files", [])
+                                     if x.get("status") in ("new","exists")}
+                        if queued - delivered:
+                            failure = "待快传录音未全部收到，请核对胶囊清单。已保留未完成的记录"
+                            res.update(ok=False, error=failure)
                 else:
-                    settings = _load_settings()
-                    auto_del = bool((settings.get("notepin_driver") or {}).get("auto_delete_from_device", False))
-                    res = sync_notepin_ble(auto_delete_from_device=auto_del, max_bytes=_auto.ble_limit)
+                    inventory = autosync.driver.list_notepin_files()
+                    if not inventory.get("ok") or autosync.driver.active_recording() != 0:
+                        raise RuntimeError("请确认胶囊已连接并已停止录音")
+                    chosen = _auto.observe(inventory)
+                    if chosen:
+                        time.sleep(4)
+                    res = sync_notepin_ble(auto_delete_from_device=False, stable_files=chosen, max_bytes=_auto.ble_limit)
+                    res["deferred"] = run_batch._safe_read_state(_auto.queue).get("wifi", {})
+                    if set(chosen) - {r.get("session_id") for r in res.get("files", [])}:
+                        res.update(ok=False, error=res.get("error") or "录音清单发生变化，请稍后再试")
                 if res.get("aborted") and _live_transfer().get("mode") == "wifi_manual":
                     _auto.reconcile_transfer()
                     _update_job(jid, status="done", message="已保存蓝牙进度", finished_at=_now_iso())
@@ -1970,10 +2038,18 @@ def api_device_sync_start(mode: str = "ble", return_ssid: str = "") -> Dict[str,
                 message = f"已接收并校验 {count} 份新录音" if count else "没有新的录音需要接收"
                 if res.get("deferred"):
                     message = (message + " · " if count else "") + f"{len(res['deferred'])} 份待 Wi-Fi 快传"
+                if wifi:
+                    _wifi_note("done", message, count=count, restored=res.get("restored"))
+                    if res.get("network_warning"):
+                        message += "。" + res["network_warning"]
                 _update_job(jid, status="done", percent=100, message=message,
                             result=res, finished_at=_now_iso())
         except Exception as exc:
-            _update_job(jid, status="failed", error=str(exc), finished_at=_now_iso())
+            if wifi:
+                why = "超时" if isinstance(exc, TimeoutError) else "未完成"
+                failure = failure or f"{stage}{why}，请确认胶囊空闲并靠近 Mac 后重试"
+                _wifi_note("failed", failure, stage=stage, error_type=type(exc).__name__)
+            _update_job(jid, status="failed", error=failure or str(exc), finished_at=_now_iso())
         finally:
             _auto.next_list = 0
             _auto.wake.set()
@@ -2115,6 +2191,8 @@ def _dispatch(method, p):
                 return recording_delete.handle(VAULT_ROOT, p, commit=True)
         finally:
             _auto.radio.release()
+    if method == "recordings.search":
+        return search_transcripts(p.get("query"))
     if method == "recordings.list":
         return api_recordings_list()
     if method == "episodes.get":
@@ -2209,6 +2287,12 @@ def _dispatch(method, p):
         raise RuntimeError("已暂停连接，点击恢复 Mac 接收后再操作")
     if method == "device.transfer":
         return _live_transfer()
+    if method == "device.restoreWifi":
+        if _busy() or _live_transfer().get("active"):
+            raise RuntimeError("传输仍在进行，请等待快传结束")
+        if not wifi_transfer.recover_network():
+            raise RuntimeError("尚未确认原网络，请从 Mac 的 Wi-Fi 菜单选择原网络")
+        return {"ok": True}
     if method == "device.wifiCheck":
         iface = wifi_transfer._detect_wifi_interface()
         return {"ask_network": bool(wifi_transfer._get_wifi_ip(iface) and not wifi_transfer._get_current_ssid(iface))}

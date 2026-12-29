@@ -447,3 +447,8 @@ dialog label.eraseText input{width:16px;height:16px;accent-color:#af392f;flex:no
 .returnNetwork{display:grid;gap:6px;font-size:13px}
 .returnNetwork small{color:var(--muted);font-size:12px}
 @media(prefers-reduced-motion:reduce){.transferMeter i{transition:none}}
+
+#syncIssues { margin: 0 18px 8px; border-radius: 9px; padding: 8px 12px; background: #fff6df; color: #70460d; font-size: 12px; line-height: 1.6; }
+#syncIssues summary { cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#syncIssues[open] summary { white-space: normal; }
+#syncIssues div { max-height: 110px; overflow-y: auto; white-space: pre-line; }

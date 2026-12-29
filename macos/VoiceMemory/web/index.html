@@ -38,6 +38,7 @@
         <button class="btn primary" id="btnRunBatch"><i data-icon="wave"></i>转写新录音</button>
       </div>
     </header>
+    <details id="syncIssues" class="hidden"><summary></summary><div aria-live="polite"></div></details>
     <section id="transferPanel" class="hidden" aria-label="胶囊传输进度">
       <div class="transferSummary">
         <button id="transferExpand" aria-expanded="false" aria-controls="transferRows" title="查看每份录音的传输进度">
@@ -172,7 +173,7 @@
               <label class="switch">低电量暂停<select data-pref="threshold" data-number><option value="0">不暂停</option><option value="10">≤ 10%</option><option value="15">≤ 15%</option><option value="20">≤ 20%</option><option value="30">≤ 30%</option></select></label>
               <label class="switch">夜间节能<input class="toggle" type="checkbox" data-pref="night"></label>
               <div class="flex wrap" id="quietTimes"><input aria-label="夜间节能开始" type="time" data-pref="quiet_start">至<input aria-label="夜间节能结束" type="time" data-pref="quiet_end"></div>
-              <p>暂停期间不主动连接。空闲暂停时长与所选时间相同。低电量时每半小时复查一次。定时任务独立执行。</p>
+              <p>暂停期间不主动连接。空闲暂停时长与所选时间相同。低电量时每半小时复查一次。低电量和夜间节能期间，定时任务仍检查本机录音，胶囊下载暂缓。</p>
             </details>
           </div>
           <div class="card">

@@ -1,5 +1,6 @@
 """使用临时目录和模拟设备检查通知、节能与断线恢复。"""
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -136,6 +137,7 @@ class BluetoothTests(unittest.TestCase):
             self.auto.tick()
         self.assertTrue(self.auto.local_done)
         self.hw.connection_status.return_value = {"connected":True}
+        (self.root / "config/state.json").write_text('{"openpin_synced":{"41":{}}}')
         self.hw.list_notepin_files.return_value = {"ok": True, "files":[
             {"session_id":41, "size":30000}, {"session_id":42, "size":40000}]}
         self.hw.sync_notepin_ble.return_value = {"ok":False,"downloaded_count":1,"files":[
@@ -152,6 +154,7 @@ class BluetoothTests(unittest.TestCase):
         restarted.track_transfer({42:40000},{"files":[{"status":"new","session_id":42}]})
         restored = autosync.AutoSync(self.root, lambda:False)
         self.assertEqual(restored.status()["transfer_ready"], 1)
+        (self.root / "config/state.json").write_text('{"openpin_synced":{"41":{},"42":{}}}')
         with patch.object(restored,"transcribe",return_value=True) as process:
             restored.tick()
             process.assert_called_once_with()
@@ -174,12 +177,16 @@ class BluetoothTests(unittest.TestCase):
         rec = self.root / "recordings"
         rec.mkdir()
         self.hw.get_recordings_dir.return_value = rec
-        self.auto.track_transfer({41:3,42:4}, {})
+        self.auto.track_transfer({41:4512,42:4512}, {})
         for sid in (41,42):
             (rec / f"{sid}.ogg").write_bytes(b"ogg")
-            (rec / f"{sid}.complete.json").write_text(json.dumps({"verified":True,"bytes":3 if sid==41 else 4}))
+            (rec / f"{sid}.metadata.json").write_text(json.dumps({"encrypted_bytes":4512}))
+            (rec / f"{sid}.complete.json").write_text(json.dumps(
+                {"verified":True,"duration_sec":1,"sha256":hashlib.sha256(b"ogg").hexdigest(),"bytes":3 if sid==41 else 4}))
         fresh = autosync.AutoSync(self.root, lambda:False)
-        self.assertEqual(fresh.reconcile_transfer(), {"ready":["41"],"waiting":["42"]})
+        queue = fresh.reconcile_transfer()
+        self.assertEqual(queue["ready"], ["41"])
+        self.assertEqual(queue["waiting"], ["42"])
         with patch.object(fresh,"transcribe",return_value=False):
             fresh.tick()
             self.assertEqual(fresh.status()["transfer_ready"],1)

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+from recording_integrity import require_space
 import sqlite3
 import subprocess
 import time
@@ -342,6 +343,7 @@ def sync_new_voice_memos(
         dst_audio = INBOX_DIR / dst_name
         tmp_audio = INBOX_DIR / f".{dst_name}.part"
 
+        require_space(tmp_audio.parent, src_p.stat().st_size, 2)
         copy_mode = _clone_or_copy(src_p, tmp_audio)
         os.replace(tmp_audio, dst_audio)
 

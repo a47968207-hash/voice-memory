@@ -1,5 +1,6 @@
 """优先交给当前接收程序处理，未安装控制台时直接转写本地文件。"""
 import fcntl
+import datetime as dt
 from pathlib import Path
 import json
 import os
@@ -102,6 +103,36 @@ def console_for(root):
         return bool(path) and Path(path).resolve() == root.resolve()
     except (OSError, UnicodeError):
         return False
+
+
+def finished(root):
+    import run_batch
+    run_batch._atomic_write_json(root / "config/schedule_checked.json", {"at": time.time()})
+
+
+def catch_up(root):
+    """只补查此版本启用后错过的最近一次计划，不回查旧录音。"""
+    marker = root / "config/schedule_checked.json"
+    request = root / "config/schedule_pending.json"
+    if not PLIST.is_file() or request.exists():
+        return
+    try:
+        plan = plistlib.loads(PLIST.read_bytes())
+        if plan["WorkingDirectory"] != str(root):
+            return
+        now = dt.datetime.now()
+        if not marker.is_file():
+            finished(root)
+            return
+        since = max(PLIST.stat().st_mtime, float(json.loads(marker.read_text())["at"]))
+        slots = [now.replace(hour=t["Hour"], minute=t["Minute"], second=0, microsecond=0)
+                 for t in plan["StartCalendarInterval"]]
+        last = max((slot if slot <= now else slot - dt.timedelta(days=1)).timestamp() for slot in slots)
+        if since < last <= now.timestamp() - 60:
+            with request.open("x") as stream:
+                json.dump({"requested": time.time(), "reason": "resume", "slot": last}, stream)
+    except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
+        return
 
 
 def queue(root):
