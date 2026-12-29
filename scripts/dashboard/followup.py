@@ -31,7 +31,7 @@ def mark(root, path, old, new, selected, remaining, settings, backup):
     pages = []
     if citations or after != summary:
         for doc in library.catalog(settings):
-            if doc["key"].startswith("tacit-knowledge/") and marker in doc["body"] and (
+            if doc["key"].startswith(library.EXPERIENCE_PREFIXES) and marker in doc["body"] and (
                 any(k["time"] in doc["body"] for k in citations) or
                 after != summary and old in doc["body"]
             ):
@@ -61,12 +61,19 @@ def resolve(root, path, params, settings, backup):
             if review["after"] and (agent.get("summary") != review["before"] or "summary" in entry):
                 raise ValueError("摘要已另行修改，请核对后选择保留当前内容")
             if review["pages"]:
-                index = Path(settings["obsidian_sync"]["decision_vault_index"]).expanduser()
+                obs_cfg = settings.get("obsidian_sync") or {}
+                index = Path(obs_cfg.get("decision_vault_index") or "").expanduser()
+                exp_dir = library.inbox_experiences_dir(settings)
                 marker = f"<!-- voice-memory:{run_batch.recording_id(path.name)} -->"
                 correction = f"发言人更正 · {review['time']} 的发言人由 {review['old']} 更正为 {review['new']}。"
                 for key in review["pages"]:
-                    dest = index.parent / key
-                    if not index.is_absolute() or dest.parent != index.parent / "tacit-knowledge" or dest.parent.is_symlink():
+                    if key.startswith("experiences/") and exp_dir is not None:
+                        dest = exp_dir.parent / key
+                        valid_dir = not exp_dir.parent.is_symlink() and not exp_dir.is_symlink() and dest.parent == exp_dir
+                    else:
+                        dest = index.parent / key
+                        valid_dir = index.is_absolute() and dest.parent == index.parent / "tacit-knowledge" and not dest.parent.is_symlink()
+                    if not valid_dir:
                         raise ValueError("请检查知识库目录")
                     data = obsidian_sync._read(dest)
                     if not data or marker.encode() not in data:

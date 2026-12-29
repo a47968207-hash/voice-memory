@@ -1375,6 +1375,7 @@
     }catch(e){toast(e.message,"error");}
   }
   async function poll(){
+    if(document.hidden)return;
     if(!state.polling){
       state.polling=true;
       try{
@@ -1545,10 +1546,38 @@
 
     renderDeviceSettings();
     const ready=ok=>ok?"已就绪":"缺失";
+    const asrSel = $("cfgAsrModel");
+    if (asrSel) {
+      const curModel = models.active_asr_model || "mlx-community/Qwen3-ASR-1.7B-8bit";
+      const localList = Array.isArray(models.available_local_asr_models) ? models.available_local_asr_models : [];
+      const seenIds = new Set();
+      const optsHtml = [];
+      for (const item of localList) {
+        if (!item?.model_id || seenIds.has(item.model_id)) continue;
+        seenIds.add(item.model_id);
+        const shortName = item.model_id.split("/").pop();
+        const sizeLabel = item.size_mb ? ` · ${Math.round(item.size_mb)} MB` : "";
+        optsHtml.push(`<option value="${esc(item.model_id)}">${esc(shortName)}${sizeLabel}（已缓存）</option>`);
+      }
+      if (curModel && !seenIds.has(curModel)) {
+        seenIds.add(curModel);
+        optsHtml.unshift(`<option value="${esc(curModel)}">${esc(curModel.split("/").pop())}（当前配置）</option>`);
+      }
+      for (const preset of ["mlx-community/Qwen3-ASR-1.7B-8bit", "mlx-community/Qwen3-ASR-0.6B-8bit"]) {
+        if (!seenIds.has(preset)) {
+          optsHtml.push(`<option value="${esc(preset)}" disabled>${esc(preset.split("/").pop())}（未下载至本机）</option>`);
+        }
+      }
+      asrSel.innerHTML = optsHtml.join("");
+      asrSel.value = curModel;
+    }
+    if ($("cfgOfflineOnly")) {
+      $("cfgOfflineOnly").checked = models.offline_only !== false;
+    }
     $("systemModelsList").innerHTML=kv([
-      ["语音转写", (models.active_asr_model||"").split("/").pop()+" · "+ready(models.active_asr_ready_offline)],
+      ["当前转写权重", (models.active_asr_model||"").split("/").pop()+" · "+ready(models.active_asr_ready_offline)],
       ["人声检测","Silero VAD · "+ready(models.silero_vad?.exists)],
-      ["声纹识别","CAM++ · "+ready(models.campplus_speaker?.exists)]
+      ["声纹识别","3D-Speaker CAM++ · "+ready(models.campplus_speaker?.exists)]
     ]);
     $("systemStorageAndSchedule").innerHTML=kv([
       ["已归档的原音",storage.archive_audio_mb+" MB"],
@@ -1586,7 +1615,10 @@
     msgEl.textContent = initialText || "正在执行后台任务…";
     fillEl.style.width = "10%";
 
+    let reading = false;
     const timer = setInterval(async () => {
+      if (reading || document.hidden) return;
+      reading = true;
       try {
         if (state.activeJobId !== jobId) return clearInterval(timer);
         const job = await rpc("jobs.get", { job_id: jobId });
@@ -1611,6 +1643,8 @@
         if (state.activeJobId !== jobId) return;
         state.activeJobId = null;
         banner.classList.add("hidden");
+      } finally {
+        reading = false;
       }
     }, 1000);
   }
@@ -1938,6 +1972,34 @@
       }
     });
 
+    if ($("cfgAsrModel")) {
+      $("cfgAsrModel").onchange = safe(async (e) => {
+        const nextModel = e.target.value;
+        try {
+          const res = await rpc("settings.patch", { asr_model: nextModel });
+          state.system = res.system;
+          renderSystem();
+          toast(`已切换本地转写模型为 ${nextModel.split("/").pop()}`, "success");
+        } catch (err) {
+          renderSystem();
+          throw err;
+        }
+      });
+    }
+    if ($("cfgOfflineOnly")) {
+      $("cfgOfflineOnly").onchange = safe(async (e) => {
+        try {
+          const res = await rpc("settings.patch", { offline_only: e.target.checked });
+          state.system = res.system;
+          renderSystem();
+          toast(e.target.checked ? "已开启转写强制纯离线模式" : "已关闭转写强制离线限制", "success");
+        } catch (err) {
+          renderSystem();
+          throw err;
+        }
+      });
+    }
+
     document.getElementById("btnSaveSystemSettings").addEventListener("click", async () => {
       try {
         const keepVal = document.getElementById("cfgKeepDays").value;
@@ -1952,6 +2014,8 @@
           obsidian_sync_enabled: document.getElementById("cfgObsidianEnabled").checked,
           notepin_auto_delete_from_device: document.getElementById("cfgAutoDeletePin").checked,
         };
+        if ($("cfgAsrModel")?.value) patch.asr_model = $("cfgAsrModel").value;
+        if ($("cfgOfflineOnly")) patch.offline_only = $("cfgOfflineOnly").checked;
         const res = await rpc("settings.patch", patch);
         state.system = res.system;
         renderSystem();
@@ -1965,8 +2029,42 @@
 
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
+  // Only restore navigation and observe existing tasks. Never replay a user action.
+  window.__vmHealth = () => {
+    if (!document.querySelector(".sidebar") || !document.querySelector(".tab-panel.active")) return null;
+    return {
+      tab: state.activeTab, category: state.category, selected: String(state.selected || ""),
+      detail: state.detailTab, doc: state.doc, job: String(state.activeJobId || ""),
+    };
+  };
+
+  document.addEventListener("DOMContentLoaded", async () => {
+    const saved = window.__vmRestore || {};
+    delete window.__vmRestore;
     bindEvents();
-    reloadAll(false).then(()=>{setInterval(poll,4000);setInterval(pollTransfer,1000);});
+    if (Object.hasOwn(headings, saved.tab)) {
+      state.category = saved.category || "";
+      state.selected = saved.selected || "";
+      state.detailTab = saved.detail || "turns";
+      state.doc = saved.doc || "";
+      if (saved.job) startJobMonitor(saved.job, "正在读取任务进度…");
+    }
+    if (document.hidden) {
+      await new Promise(resolve => {
+        const onShow = () => {
+          if (document.hidden) return;
+          document.removeEventListener("visibilitychange", onShow);
+          resolve();
+        };
+        document.addEventListener("visibilitychange", onShow);
+      });
+    }
+    await reloadAll(false);
+    if (Object.hasOwn(headings, saved.tab)) switchTab(saved.tab, state.category);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) poll();
+    });
+    setInterval(poll, 4000);
+    setInterval(pollTransfer, 1000);
   });
 })();

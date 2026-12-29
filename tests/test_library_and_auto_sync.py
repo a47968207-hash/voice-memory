@@ -791,6 +791,10 @@ class DailySummaryTests(unittest.TestCase):
                 self.assertIn("工作讨论", day.read_text())
                 docs = library.catalog(cfg)
                 self.assertEqual(len(docs), 1)
+                self.assertTrue(docs[0]["key"].startswith("experiences/"))
+                self.assertEqual(docs[0]["kind"], "录音经验")
+                self.assertEqual(list((wiki / "tacit-knowledge").glob("*.md")), [])
+                self.assertEqual(len(list((inbox / "experiences").glob("*.md"))), 1)
                 self.assertIn("#^voice-" + run_batch.recording_id(episode.name), docs[0]["body"])
                 self.assertNotIn("file://", docs[0]["body"])
                 item = {"episode_filename": episode.name, "manual_links": []}

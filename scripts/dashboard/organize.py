@@ -162,12 +162,26 @@ def _plain(text):
     return re.sub(r"([\\*_<>\[\]`#|])", r"\\\1", text)
 
 
-def publish(settings, episode, meta, result):
+def experience_target_dir(settings):
+    """优先将单次录音经验卡片写入前置收件箱 voice-inbox/experiences，避免直接堆积污染正式知识库。"""
     cfg = settings.get("obsidian_sync", {})
+    exp_dir = library.inbox_experiences_dir(settings)
+    if exp_dir is not None:
+        inbox = exp_dir.parent
+        if not inbox.parent.is_dir() or inbox.parent.is_symlink() or inbox.is_symlink() or exp_dir.is_symlink():
+            raise OSError("语音收件箱暂不可用")
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        return exp_dir, "experiences"
     idx = Path(cfg.get("decision_vault_index") or "").expanduser()
     folder = idx.parent / "tacit-knowledge"
     if not idx.is_absolute() or not idx.is_file() or not folder.is_dir() or folder.is_symlink():
         raise OSError("知识库暂不可用")
+    return folder, "tacit-knowledge"
+
+
+def publish(settings, episode, meta, result):
+    cfg = settings.get("obsidian_sync", {})
+    folder, prefix = experience_target_dir(settings)
     uid = run_batch.recording_id(episode.name)
     # 文件名只取固定日期与摘要标识。模型输出不参与路径选择。
     day = str(meta.get("date", ""))[:10]
@@ -191,7 +205,7 @@ def publish(settings, episode, meta, result):
         existing = target.read_text()
         if marker not in existing or any(_plain(k["quote"]) not in existing for k in result["insights"]):
             raise OSError("请检查同名知识页")
-        return target.name
+        return f"{prefix}/{target.name}"
     # 标题来自已核对原话的首条经验。文件名不依赖生成内容。
     title = next((k["title"] for k in result["insights"] if k.get("title")), result["title"])
     rows = ["---", "aliases:", "  - " + json.dumps(title, ensure_ascii=False), "---",
@@ -219,7 +233,7 @@ def publish(settings, episode, meta, result):
                 out.write("\n".join(rows))
     finally:
         tmp.unlink(missing_ok=True)
-    return target.name
+    return f"{prefix}/{target.name}"
 
 
 class Organizer:
@@ -417,7 +431,7 @@ class Organizer:
             result = {**result, **{k: entry[k] for k in ("title", "summary", "category") if k in entry}}
             job["knowledge"] = "failed"
             page = publish(settings, path, meta, result)
-            job.update(knowledge="written", page="tacit-knowledge/" + page)
+            job.update(knowledge="written", page=page)
         for key in ("parts", "error", "retry_at", "attempt", "result", "once", "publish_only"):
             job.pop(key, None)
         job["done"] = job["knowledge"] in ("none", "written") and job.get("citations") != "review"

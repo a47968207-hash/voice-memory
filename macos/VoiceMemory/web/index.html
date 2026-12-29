@@ -75,7 +75,7 @@
       <div class="master">
         <div class="tools">
           <label class="search"><i data-icon="search"></i><input type="search" id="queryDocs" placeholder="搜索知识、纪要或心得"></label>
-          <select id="docKind" aria-label="知识分类"><option value="">全部资料</option><option>隐性知识</option><option>会议纪要</option><option>专题</option><option>个人心得</option></select>
+          <select id="docKind" aria-label="知识分类"><option value="">全部资料</option><option>隐性知识</option><option>录音经验</option><option>会议纪要</option><option>专题</option><option>个人心得</option></select>
         </div>
         <div id="docList" class="scroll"></div>
       </div>
@@ -249,6 +249,8 @@
           </div>
           <div class="card">
             <h2>本地模型</h2>
+            <label class="switch">语音转写模型<select id="cfgAsrModel" aria-label="本地语音转写模型"></select></label>
+            <label class="switch">转写强制纯离线运行<input type="checkbox" class="toggle" id="cfgOfflineOnly"></label>
             <div id="systemModelsList" class="kv"></div>
           </div>
         </div>

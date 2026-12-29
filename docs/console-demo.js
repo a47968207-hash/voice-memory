@@ -83,7 +83,12 @@
       term_groups: {"候补名单": "工作相关", "薄荷": "生活相关", "声音地图": "学习相关"}, replacements: {}},
     system: {schedule: {enabled: true, times: ["20:30"]},
       storage: {archive_audio_mb: 25, notepin_staging_mb: 8, disk_free_gb: 128},
-      models: {active_asr_model: "Qwen3-ASR", active_asr_ready_offline: true,
+      models: {active_asr_model: "mlx-community/Qwen3-ASR-1.7B-8bit", active_asr_ready_offline: true,
+        offline_only: true,
+        available_local_asr_models: [
+          {model_id: "mlx-community/Qwen3-ASR-1.7B-8bit", size_mb: 1840, ready_offline: true},
+          {model_id: "mlx-community/Qwen3-ASR-0.6B-8bit", size_mb: 690, ready_offline: true}
+        ],
         silero_vad: {exists: true}, campplus_speaker: {exists: true}}}
   };
   const bars = Array.from({length: 130}, (_, i) => Math.round(8 + 86 * Math.abs(Math.sin(i * 2.3) * Math.cos(i / 9))));

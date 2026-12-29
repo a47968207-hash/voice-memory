@@ -1555,6 +1555,13 @@ def sync_outputs_to_obsidian_inbox(settings: Optional[Dict[str, Any]] = None, *,
     else:
         overview.append("- *（暂无会议或课程完整逐字稿）*")
 
+    exp_dir = inbox_root / "experiences"
+    exp_files = sorted(exp_dir.glob("*.md"), reverse=True) if (exp_dir.is_dir() and not exp_dir.is_symlink()) else []
+    if exp_files:
+        overview.extend(["", "## 四、💡 单次录音经验卡片（待周同步归并入正式知识库）", ""])
+        for ef in exp_files[:40]:
+            overview.append(f"- [{ef.stem}](./experiences/{ef.name})")
+
     return obsidian_sync.publish(
         VAULT_ROOT,
         inbox_root,
@@ -2090,6 +2097,9 @@ def run_pipeline(
                     and any(key in str(exc).lower() for key in ("模型", "model", "out of memory", "metal"))):
                     raise
                 fail_file(f_hash, audio_path, stage, exc)
+            finally:
+                # 下一份录音解码前释放原始波形，后续写入只使用分段和识别结果。
+                waveform = None
 
         # Phase 2：跨文件/跨午夜收集全批次本人开口窗口 + 加载已有切片时段用于双端同场防重 -> 统一四档定档 & 安全控制落盘
         self_windows = _collect_self_speech_windows(

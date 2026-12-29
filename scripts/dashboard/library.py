@@ -16,7 +16,18 @@ import run_batch
 
 CATEGORIES = ("工作讨论", "闲谈与想法", "生活相关")
 FOLDERS = {"tacit-knowledge": "隐性知识", "meetings": "会议纪要", "topics": "专题"}
+EXPERIENCE_PREFIXES = ("experiences/", "tacit-knowledge/")
 WAVE_LOCK = threading.BoundedSemaphore(2)
+
+
+def inbox_experiences_dir(settings: dict) -> Path | None:
+    raw = str((settings.get("obsidian_sync") or {}).get("voice_inbox_dir") or "").strip()
+    if not raw:
+        return None
+    inbox = Path(raw).expanduser()
+    if not inbox.is_absolute() or inbox.is_symlink():
+        return None
+    return inbox / "experiences"
 
 
 def load(root: Path) -> dict:
@@ -131,23 +142,32 @@ def _document_title(body: str, stem: str) -> str:
 
 
 def catalog(settings):
-    """只读取已配置目录中的三类正文，忽略归档、嵌套目录和符号链接。"""
+    """读取正式知识库中的三类正文与前置收件箱中的单次录音经验卡片，忽略归档、嵌套目录和符号链接。"""
     index = (settings.get("obsidian_sync") or {}).get("decision_vault_index")
     docs = []
-    if not index:
-        return docs
-    root = Path(index).expanduser().parent
-    for folder, label in FOLDERS.items():
-        directory = root / folder
-        if directory.is_symlink() or not directory.is_dir():
-            continue
-        for path in sorted(directory.glob("*.md"), reverse=True):
+    if index:
+        root = Path(index).expanduser().parent
+        for folder, label in FOLDERS.items():
+            directory = root / folder
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.md"), reverse=True):
+                try:
+                    body = _read_doc(path)
+                except OSError:
+                    continue
+                if body:
+                    docs.append({"key": f"{folder}/{path.name}", "kind": label,
+                                 "title": _document_title(body, path.stem), "body": body})
+    exp_dir = inbox_experiences_dir(settings)
+    if exp_dir is not None and not exp_dir.is_symlink() and exp_dir.is_dir():
+        for path in sorted(exp_dir.glob("*.md"), reverse=True):
             try:
                 body = _read_doc(path)
             except OSError:
                 continue
             if body:
-                docs.append({"key": f"{folder}/{path.name}", "kind": label,
+                docs.append({"key": f"experiences/{path.name}", "kind": "录音经验",
                              "title": _document_title(body, path.stem), "body": body})
     return docs
 
@@ -165,7 +185,7 @@ def connect(items, docs):
         key = doc["key"]
         refs = set()
         marker = re.search(r"<!-- voice-memory:([0-9a-f]{12}) -->", doc["body"])
-        if marker and marker[1] in by_id and key.startswith("tacit-knowledge/"):
+        if marker and marker[1] in by_id and key.startswith(EXPERIENCE_PREFIXES):
             by_id[marker[1]]["links"][key] = "引用逐字稿"
         for raw in re.findall(r"\]\(([^)\n]+)\)|\[\[([^\]|\n]+)", doc["body"]):
             uri = unquote(raw[0] or raw[1]).split("#")[0]
@@ -184,7 +204,7 @@ def connect(items, docs):
         linked = item["links"]
         meeting_files = {Path(k).name for k in linked if k.startswith("meetings/")}
         for key, refs in citations.items():
-            if key.startswith("tacit-knowledge/") and meeting_files & refs:
+            if key.startswith(EXPERIENCE_PREFIXES) and meeting_files & refs:
                 linked.setdefault(key, "引用相关纪要")
         for key in item["manual_links"]:
             if key in citations:

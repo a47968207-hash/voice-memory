@@ -89,14 +89,31 @@ def write_archive(app, build):
     print(f"已生成 {dest}，未改动已安装的应用。")
 
 
-def install(root, target, *, build_only=False, replace_native=False, allow_change=False):
+def signing_identity(root, *, build_only=False):
+    """安装时优先使用明确指定的签名，其次使用本机保存的证书指纹。"""
+    override = os.getenv("VOICE_MEMORY_SIGN_IDENTITY")
+    if override:
+        return override
+    path = root / "config/macos-signing-identity.txt"
+    if build_only or not os.path.lexists(path):
+        return "-"
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("签名配置必须是本机普通文件，已停止更新。")
+    fingerprint = path.read_text().strip()
+    if not re.fullmatch(r"[A-Fa-f0-9]{40}", fingerprint):
+        raise ValueError("签名证书指纹格式无效，已保留现有应用。")
+    return fingerprint.upper()
+
+
+def install(root, target, *, build_only=False, replace_native=False, allow_change=False,
+            before_replace=None):
     build = root / "macos/build"
     build.mkdir(parents=True, exist_ok=True)
     project_ui = os.getenv("VOICE_MEMORY_PROJECT_UI", "0" if build_only else "1")
     if project_ui not in {"0", "1"}:
         raise ValueError("VOICE_MEMORY_PROJECT_UI 仅支持 0 或 1。")
     project_ui = project_ui == "1"
-    identity = os.getenv("VOICE_MEMORY_SIGN_IDENTITY") or "-"
+    identity = signing_identity(root, build_only=build_only)
     for name in ASSETS:
         path = root / "macos/VoiceMemory/web" / name
         if not path.is_file() or not path.stat().st_size:
@@ -141,6 +158,13 @@ def install(root, target, *, build_only=False, replace_native=False, allow_chang
                                  "已保留原应用，请查看 README 中的原生更新说明。")
             if not replace_native and project_ui != old[2]:
                 raise ValueError("切换界面加载方式需要显式使用 --replace-native。")
+            # 先完成签名与校验，调用方可在替换前最后确认任务空闲并正常退出应用。
+            if before_replace is not None:
+                before_replace(stage)
+                if inspect(target, root) != old or inspect(stage, root) != new:
+                    raise ValueError("准备更新时应用发生变化，已停止替换。")
+                if inputs(root, project_ui, signing_identity(root)) != token:
+                    raise ValueError("准备更新时源码或签名配置发生变化，已停止替换。")
             if subprocess.run(["/usr/bin/pgrep", "-x", "VoiceMemory"], capture_output=True).returncode != 1:
                 raise ValueError("请在录音和处理结束后退出 Voice Memory，再更新原生组件。")
         atomic_move(stage, target, bool(old))

@@ -288,7 +288,7 @@ def api_recordings_list() -> Dict[str, Any]:
     documents = library.catalog(settings)
     processed_map: Dict[str, Any] = state.get("processed_files") or {}
     by_path = {row["archived_path"]: uid for uid, row in processed_map.items() if row.get("archived_path")}
-    pages = {doc["key"]: doc["body"] for doc in documents if doc["key"].startswith("tacit-knowledge/")}
+    pages = {doc["key"]: doc["body"] for doc in documents if doc["key"].startswith(library.EXPERIENCE_PREFIXES)}
 
     mt_by_ep_ref: Dict[str, List[str]] = {}
     mt_dir = VAULT_ROOT / "meetings"
@@ -348,7 +348,8 @@ def api_recordings_list() -> Dict[str, Any]:
                 progress["knowledge"] = "missing"
             if not (processed_map.get(auid, {}).get("user_deleted") or sessions.get(epf.name, {}).get("audio_deleted")):
                 text = "\n".join(t["text"] for t in turns)
-                transcripts[epf.name] = (text, text.lower())
+                lower = text.lower()
+                transcripts[epf.name] = (text, text if text == lower else lower)
             preview_txt = " / ".join(f"{t['speaker']}：{t['text'][:42]}" for t in turns[:2])
 
             items.append(

@@ -94,15 +94,18 @@ final class PythonBackendBridge {
 
     private func consumeStdout(_ chunk: Data) {
         lock.lock()
-        stdoutBuffer.append(chunk)
         var lines: [Data] = []
-        while let nlRange = stdoutBuffer.range(of: Data([0x0A])) {
-            let lineData = stdoutBuffer.subdata(in: 0..<nlRange.lowerBound)
-            stdoutBuffer.removeSubrange(0..<nlRange.upperBound)
-            if !lineData.isEmpty {
-                lines.append(lineData)
+        var start = chunk.startIndex
+        // Scan only new bytes and release large responses after each complete line.
+        while let newline = chunk[start...].firstIndex(of: 0x0A) {
+            stdoutBuffer.append(chunk[start..<newline])
+            if !stdoutBuffer.isEmpty {
+                lines.append(stdoutBuffer)
+                stdoutBuffer = Data()
             }
+            start = chunk.index(after: newline)
         }
+        stdoutBuffer.append(chunk[start...])
         lock.unlock()
 
         for line in lines {
@@ -136,6 +139,7 @@ final class PythonBackendBridge {
         lock.lock()
         let callbacks = Array(pending.values)
         pending.removeAll()
+        stdoutBuffer = Data()
         process = nil
         stdinHandle = nil
         let shouldRestart = !shuttingDown
@@ -657,16 +661,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let vaultRoot = resolveVaultRoot()
         backend = PythonBackendBridge(vaultRoot: vaultRoot)
 
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let ucc = WKUserContentController()
-        ucc.add(self, name: "nativeBridge")
-        config.userContentController = ucc
-
-        webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = self
-        webView.setValue(false, forKey: "drawsBackground")
-
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1320, height: 860),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -677,8 +671,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         window.title = "Voice Memory"
         window.isReleasedWhenClosed = false
         window.center()
-        window.contentView = webView
         if !CommandLine.arguments.contains("--background") {
+            installPage()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -689,9 +683,150 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         micRecorder.onStateUpdate = { [weak self] payload in
             self?.emitToWeb(function: "__onNativeMicState", payload: payload)
         }
-
-        loadBundledUI()
     }
+
+    private var healthTimer: Timer?
+    private var awaitingReply = false
+    private var failedChecks = 0
+    private var contentTerminated = false
+    private var recoveryTimes: [TimeInterval] = []
+    private var navigation = [String: String]()
+
+    private func detachPage() {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nativeBridge")
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
+        if webView != nil {
+            window.makeFirstResponder(nil)
+            window.initialFirstResponder = nil
+            webView.removeFromSuperview()
+            window.contentView = nil
+        }
+        webView = nil
+        failedChecks = 0
+        awaitingReply = false
+        contentTerminated = false
+    }
+
+    private func installPage() {
+        detachPage()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let controller = config.userContentController
+        controller.add(self, name: "nativeBridge")
+        if let data = try? JSONSerialization.data(withJSONObject: navigation),
+           let json = String(data: data, encoding: .utf8) {
+            controller.addUserScript(WKUserScript(source: "window.__vmRestore = \(json);",
+                injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+        window.contentView = webView
+        loadBundledUI()
+        if healthTimer == nil {
+            healthTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: true) { [weak self] _ in
+                self?.checkPage()
+            }
+            healthTimer?.tolerance = 1
+        }
+    }
+
+    private var canCheckPage: Bool {
+        window.isVisible && window.occlusionState.contains(.visible) && !window.isMiniaturized
+            && !NSApp.isHidden && !window.inLiveResize && window.attachedSheet == nil
+    }
+
+    // Sample only this window's sidebar. A stalled compositor can still answer JavaScript.
+    private func sidebarIsBlank() -> Bool {
+        guard let screen = NSScreen.screens.first, window.windowNumber > 0 else { return false }
+        let area = CGRect(x: window.frame.minX + 6, y: screen.frame.maxY - window.frame.maxY + 40,
+                          width: 132, height: 128)
+        guard let image = CGWindowListCreateImage(area, .optionIncludingWindow,
+                CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .nominalResolution]),
+              image.width > 0, image.height > 0 else { return false }
+        var pixels = [UInt8](repeating: 255, count: 32 * 32)
+        return pixels.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(data: buffer.baseAddress, width: 32, height: 32,
+                    bitsPerComponent: 8, bytesPerRow: 32, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 32, height: 32))
+            return Int(buffer.max() ?? 255) - Int(buffer.min() ?? 0) <= 3
+        }
+    }
+
+    private func checkPage() {
+        guard let page = webView, canCheckPage else {
+            failedChecks = 0
+            return
+        }
+        if contentTerminated {
+            recoverPage("WebContent terminated")
+            return
+        }
+        if awaitingReply {
+            recordFailure("JavaScript timeout")
+            return
+        }
+        awaitingReply = true
+        page.evaluateJavaScript("window.__vmHealth?.()") { [weak self, weak page] value, _ in
+            guard let self, let page, page === self.webView else { return }
+            self.awaitingReply = false
+            guard self.canCheckPage else { self.failedChecks = 0; return }
+            guard let state = value as? [String: String] else {
+                self.recordFailure("page unavailable")
+                return
+            }
+            self.navigation = state
+            if self.sidebarIsBlank() {
+                self.recordFailure("blank sidebar")
+            } else {
+                self.failedChecks = 0
+            }
+        }
+    }
+
+    private func recordFailure(_ reason: String) {
+        failedChecks += 1
+        if failedChecks >= 3 { recoverPage(reason) }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        contentTerminated = true
+        if canCheckPage { recoverPage("WebContent terminated") }
+    }
+
+    private func recoverPage(_ reason: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        recoveryTimes.removeAll { now - $0 >= 120 }
+        NSLog("[VoiceMemory] Console recovery: \(reason), attempts: \(recoveryTimes.count)")
+        if recoveryTimes.count < 2 {
+            recoveryTimes.append(now)
+            installPage()
+            return
+        }
+        detachPage()
+        let label = NSTextField(labelWithString: "控制台多次加载失败。后台任务仍可继续。")
+        let button = NSButton(title: "恢复控制台", target: self, action: #selector(retryPage))
+        let stack = NSStackView(views: [label, button])
+        stack.orientation = .vertical
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        window.contentView = container
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                                     stack.centerYAnchor.constraint(equalTo: container.centerYAnchor)])
+    }
+
+    @objc private func retryPage() {
+        guard window.attachedSheet == nil else { return }
+        recoveryTimes.removeAll()
+        installPage()
+        window.makeKeyAndOrderFront(nil)
+    }
+
 
     private func loadBundledUI() {
         if let webDir = Bundle.main.resourceURL?.appendingPathComponent("web", isDirectory: true) {
@@ -725,7 +860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard
-            message.name == "nativeBridge",
+            message.webView === webView, webView != nil, message.name == "nativeBridge",
             let body = message.body as? [String: Any],
             let kind = body["kind"] as? String
         else { return }
@@ -736,7 +871,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         case "rpc":
             let method = (body["method"] as? String) ?? ""
             let params = (body["params"] as? [String: Any]) ?? [:]
-            backend.call(method: method, params: params) { [weak self] result in
+            backend.call(method: method, params: params) { [weak self, weak page = webView] result in
+                guard let page, page === self?.webView else { return }
                 switch result {
                 case .success(let val):
                     self?.resolveWebCallback(cbId: cbId, ok: true, data: val, error: nil)
@@ -794,7 +930,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                     "raw_audio_rel": rawRel,
                     "enroll_filename": enrollFile,
                 ]
-            ) { [weak self] result in
+            ) { [weak self, weak page = webView] result in
+                guard let page, page === self?.webView else { return }
                 switch result {
                 case .success(let val):
                     guard
@@ -844,12 +981,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             panel.canChooseDirectories = false
             panel.allowsMultipleSelection = false
             panel.allowedContentTypes = [.json]
-            panel.beginSheetModal(for: window) { [weak self] resp in
+            panel.beginSheetModal(for: window) { [weak self, weak page = webView] resp in
+                guard let page, page === self?.webView else { return }
                 guard resp == .OK, let url = panel.url else {
                     self?.resolveWebCallback(cbId: cbId, ok: true, data: ["cancelled": true], error: nil)
                     return
                 }
-                self?.backend.call(method: "device.importPairingFile", params: ["path": url.path]) { res in
+                self?.backend.call(method: "device.importPairingFile", params: ["path": url.path]) { [weak page] res in
+                    guard let page, page === self?.webView else { return }
                     switch res {
                     case .success(let v): self?.resolveWebCallback(cbId: cbId, ok: true, data: v, error: nil)
                     case .failure(let e): self?.resolveWebCallback(cbId: cbId, ok: false, data: nil, error: e.localizedDescription)
@@ -861,12 +1000,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             panel.title = "导出离线 NotePin S 配对备份文件 (.json)"
             panel.nameFieldStringValue = "notepin-pairing-backup.json"
             panel.allowedContentTypes = [.json]
-            panel.beginSheetModal(for: window) { [weak self] resp in
+            panel.beginSheetModal(for: window) { [weak self, weak page = webView] resp in
+                guard let page, page === self?.webView else { return }
                 guard resp == .OK, let url = panel.url else {
                     self?.resolveWebCallback(cbId: cbId, ok: true, data: ["cancelled": true], error: nil)
                     return
                 }
-                self?.backend.call(method: "device.exportPairingFile", params: ["path": url.path]) { res in
+                self?.backend.call(method: "device.exportPairingFile", params: ["path": url.path]) { [weak page] res in
+                    guard let page, page === self?.webView else { return }
                     switch res {
                     case .success(let v): self?.resolveWebCallback(cbId: cbId, ok: true, data: v, error: nil)
                     case .failure(let e): self?.resolveWebCallback(cbId: cbId, ok: false, data: nil, error: e.localizedDescription)
@@ -890,7 +1031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let jsonStr = String(data: jsonData, encoding: .utf8)
         else { return }
         let js = "window.\(function) && window.\(function)(\(jsonStr));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func setupMainMenu() {
@@ -901,6 +1042,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "关于 Voice Memory", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
+        let retry = appMenu.addItem(withTitle: "恢复控制台", action: #selector(retryPage), keyEquivalent: "r")
+        retry.target = self
+        retry.keyEquivalentModifierMask = [.command, .shift]
         appMenu.addItem(withTitle: "隐藏 Voice Memory", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "退出 Voice Memory", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -922,6 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if healthTimer == nil { installPage() }
         window.makeKeyAndOrderFront(nil)
         return true
     }
@@ -941,6 +1086,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func applicationWillTerminate(_ notification: Notification) {
         audioPlayer.stop()
         micRecorder.stopRecording(cancelled: true)
+        healthTimer?.invalidate()
+        detachPage()
         backend?.shutdown()
     }
 }

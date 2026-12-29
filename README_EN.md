@@ -170,21 +170,29 @@ Search by subject, date, speaker or transcript. Select **听这段** to play jus
 <a id="knowledge"></a>
 ### Optional summaries and knowledge notes
 
-To enable optional summaries, install and sign in to the [Antigravity CLI](https://antigravity.google/docs/cli/headless/), then enable automatic organization under More. This sends new transcript text to the selected model, Gemini Carbon High by default. Audio and voiceprints stay local. You can manage Apple recordings and knowledge publishing separately. Knowledge notes use a subject and an action as the title and include the original quote, time and transcript link.
+To enable optional summaries, install and sign in to the [Antigravity CLI](https://antigravity.google/docs/cli/headless/), then enable automatic organization under More. This sends new transcript text to the selected model, Gemini Carbon High by default. Audio and voiceprints stay local. You can also switch between locally cached Apple MLX transcription models directly under **More → Local Models**. You can manage Apple recordings and knowledge publishing separately. Knowledge notes use a subject and an action as the title and include the original quote, time and transcript link.
 
-For Obsidian, enable `obsidian_sync.enabled` and set `voice_inbox_dir` to a dedicated folder in a vault outside the checkout. Edit the copies there. Sync preserves edits and places competing revisions in `待合并/` for review. Set `obsidian_sync.decision_vault_index` to the absolute path of your wiki index. To publish knowledge notes, create a `tacit-knowledge/` directory beside the index and enable knowledge publishing in the console.
+For Obsidian, enable `obsidian_sync.enabled` and set `voice_inbox_dir` to a dedicated folder in a vault outside the checkout. Edit the copies there. Sync preserves edits and places competing revisions in `待合并/` for review. Set `obsidian_sync.decision_vault_index` to the absolute path of your wiki index. When `voice_inbox_dir` is configured, single-session `#录音经验` notes are staged in `voice_inbox_dir/experiences/` so your curated `tacit-knowledge/` folder stays free of daily single-recording clutter (falling back to `tacit-knowledge/` beside the index only when `voice_inbox_dir` is unset).
 
 <a id="upgrade"></a>
 ## Update an existing installation
 
 Run `git pull --ff-only` from your checkout. If dependencies have changed, rerun the setup command for your installation. Existing settings are preserved. Command-line users only need to restart their receiver.
 
+### Recover a blank or unresponsive console
+
+While the window is visible, Voice Memory checks JavaScript and a small region of its own sidebar about every six seconds. It processes the pixels in memory and saves no images. Three consecutive failed checks or a terminated web process trigger a new view. The same background process continues recording transfers and transcription. You do not need to start sync again.
+
+- Choose **恢复控制台** in the app menu or press `⌘⇧R`. If another failure follows two automatic attempts within two minutes, use the recovery button.
+- The console tries to restore the last observed tab and session. Unsaved edits may be lost. Checks pause while hidden or minimized. Background launches defer loading the page until the window opens.
+- This feature requires a native update. On macOS, `.venv/bin/python tests/check_console_recovery.py` opens an isolated window and simulates a blank page and file reception without connecting to a recorder.
+
 ### Update the optional macOS console
 
 Keep the original checkout in a trusted directory. After updating it, run `bash scripts/build_macos_app.sh`. The optional console uses a single installation at `/Applications/Voice Memory.app`. Routine interface and Python updates keep the signed app intact. Quit and reopen it after recording and processing finish to load the changes.
 
 - **Permissions.** The installer checks the project path, identifier and signature. For native changes it checks that each version satisfies the other's [Apple code signing requirement](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/). Failed checks leave the current app in place.
-- **Native updates.** Quit the app and run `bash scripts/build_macos_app.sh --replace-native` to rebuild and check native components. A change to an ad hoc signed binary can prompt macOS to request access again. Append `--allow-identity-change` only if you accept that change. To keep using an installed developer signing identity, specify it with `VOICE_MEMORY_SIGN_IDENTITY`. A failed post-install check restores the previous app.
+- **Native updates.** Quit the app and run `bash scripts/build_macos_app.sh --replace-native` to rebuild and check native components. A change to an ad hoc signed binary can prompt macOS to request access again. Append `--allow-identity-change` only if you accept that change. To reuse a local developer certificate, save its 40-digit hex fingerprint from `security find-identity -v -p codesigning` on a single line in `config/macos-signing-identity.txt`. Git ignores this file. The private key stays in Keychain. Signing stops if the certificate is unavailable. Update the fingerprint after renewing the certificate. `VOICE_MEMORY_SIGN_IDENTITY` overrides the local preference. Archive-only builds ignore the preference. A failed post-install check restores the previous app.
 - **Build without installing.** Use `bash scripts/build_macos_app.sh --build-only` to create `macos/build/Voice Memory.zip`. It includes web assets and still uses the local checkout. Temporary app bundles are cleaned up after the build. Routine updates do not require unzipping an archive.
 
 After updating, check Voice Memos under More → Apple Local Recordings → Check Read Access. If you use NotePin S, check its connection under More.

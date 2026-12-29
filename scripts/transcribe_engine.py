@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -177,8 +178,21 @@ def decode_audio_16k_mono(audio_path: Path) -> np.ndarray:
         str(SAMPLE_RATE),
         "pipe:1",
     ]
-    proc = subprocess.run(cmd, check=True, capture_output=True)
-    return np.frombuffer(proc.stdout, dtype=np.float32)
+    # 直接把解码结果追加到同一缓冲区，不在 communicate() 尾部再拼接整份音频。
+    pcm = bytearray()
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=errors
+    ) as proc:
+        try:
+            while block := proc.stdout.read(1024 * 1024):
+                pcm.extend(block)
+        except BaseException:
+            proc.kill()
+            raise
+        if proc.wait():
+            errors.seek(0)
+            raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=errors.read(8192))
+    return np.frombuffer(memoryview(pcm).toreadonly(), dtype=np.float32)
 
 
 def write_wav_16k(out_path: Path, samples: np.ndarray) -> None:
@@ -373,12 +387,16 @@ class LocalVoiceEngine:
         )
         vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=120)
 
-        vad_wav = self._prepare_vad_waveform(waveform)
+        # 12 秒同时是 3 秒增益窗口和 512 采样点的整数倍。整段共用一个检测器。
         win = 512
-        total = len(vad_wav)
+        total = len(waveform)
+        block = 12 * SAMPLE_RATE
         raw_segs: List[Tuple[float, float]] = []
         for idx in range(0, total, win):
-            chunk = vad_wav[idx : idx + win]
+            if idx % block == 0:
+                vad_wav = self._prepare_vad_waveform(waveform[idx : idx + block])
+            offset = idx % block
+            chunk = vad_wav[offset : offset + win]
             if len(chunk) < win:
                 chunk = np.pad(chunk, (0, win - len(chunk)))
             vad.accept_waveform(chunk.tolist())

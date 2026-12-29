@@ -70,6 +70,45 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.current.read_text(), value)
         self.assertFalse(list(self.target.parent.glob("*.noindex")))
 
+    def test_saved_signer_reused_for_native_updates_only(self):
+        del os.environ["VOICE_MEMORY_SIGN_IDENTITY"]
+        path = self.root / "config/macos-signing-identity.txt"
+        installer.save_receipt(path, "ac" * 20)
+        installer.install(self.root, self.target, replace_native=True, allow_change=True)
+        self.assertEqual(installer.subprocess.run.call_args_list[0].args[0][-1], "AC" * 20)
+        installer.subprocess.run.reset_mock()
+        installer.install(self.root, self.target)
+        installer.subprocess.run.assert_not_called()
+        self.assertEqual(installer.signing_identity(self.root, build_only=True), "-")
+        os.environ["VOICE_MEMORY_SIGN_IDENTITY"] = "explicit"
+        self.assertEqual(installer.signing_identity(self.root), "explicit")
+
+    def test_invalid_signer_does_not_fall_back_to_ad_hoc(self):
+        del os.environ["VOICE_MEMORY_SIGN_IDENTITY"]
+        path = self.root / "config/macos-signing-identity.txt"
+        for value in ["", "-", "incomplete"]:
+            installer.save_receipt(path, value)
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                installer.install(self.root, self.target)
+        installer.subprocess.run.assert_not_called()
+        self.assert_single()
+
+    def test_cancel_after_signing_preserves_existing_installation(self):
+        def busy(stage):
+            self.assertTrue(stage.is_dir())
+            raise ValueError("正在录音")
+        with self.assertRaisesRegex(ValueError, "正在录音"):
+            installer.install(self.root, self.target, before_replace=busy)
+        self.assert_single()
+        self.assertFalse(self.receipt.exists())
+
+    def test_change_after_signing_prevents_swap(self):
+        def change(stage):
+            (stage / "version").write_text("modified")
+        with self.assertRaisesRegex(ValueError, "发生变化"):
+            installer.install(self.root, self.target, before_replace=change)
+        self.assert_single()
+
     def test_migrate_receipt_and_update_ui_while_running(self):
         self.build.mkdir()
         legacy = self.build / self.receipt.name
