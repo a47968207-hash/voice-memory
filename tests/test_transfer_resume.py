@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -375,8 +376,6 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
     """Simulate a hotspot locally. No credentials, network changes or device access."""
 
     async def run_transfer(self, mismatch, multiple=False):
-        import bleak
-        import websockets.asyncio.server as server
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         source = bytes(range(251)) * 80
         prefix = source[:14500]
@@ -396,10 +395,17 @@ class WifiTransferTests(unittest.IsolatedAsyncioTestCase):
                 handler(None, packet[:7] + bytes(20))
 
         client.write_gatt_char = reply
-        self.enterContext(patch.object(bleak, "BleakClient", return_value=client))
         fake_server = MagicMock()
         fake_server.wait_closed = AsyncMock()
-        serve = self.enterContext(patch.object(server, "serve", AsyncMock(return_value=fake_server)))
+        serve = AsyncMock(return_value=fake_server)
+        server = SimpleNamespace(serve=serve)
+        sockets = SimpleNamespace(asyncio=SimpleNamespace(server=server))
+        self.enterContext(patch.dict(sys.modules, {
+            "bleak": SimpleNamespace(BleakClient=MagicMock(return_value=client)),
+            "websockets": sockets,
+            "websockets.asyncio": sockets.asyncio,
+            "websockets.asyncio.server": server,
+        }))
         ws = AsyncMock()
         ws.local_address, ws.remote_address = ("192.168.3.2", 8081), ("192.168.3.1", 4012)
         packet = wifi_transfer._build_wifi_packet
