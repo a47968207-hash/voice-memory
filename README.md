@@ -6,7 +6,7 @@
 
 ![在原生桌面控制台中按主题检索会话、查看摘要与波形，并逐句定点回听原音](docs/assets/console-overview.png)
 
-[English](README_EN.md) · [3 分钟快速体验](#quickstart) · [产品价值与实战案例](#why) · [日常高频用法](#usage) · [桌面控制台](#console) · [NotePin S 直连](#notepin) · [技术架构](#architecture) · [版本更新](#upgrade)
+[English](README_EN.md) · [3 分钟快速体验](#quickstart) · [产品价值与实战案例](#why) · [与现有工具对比](#compare) · [日常高频用法](#usage) · [桌面控制台](#console) · [NotePin S 直连](#notepin) · [技术架构](#architecture) · [版本更新](#upgrade)
 
 <a id="quickstart"></a>
 ## 3 分钟快速体验
@@ -60,7 +60,19 @@ bash scripts/setup_models.sh
 - **客观边界说明**：
   - 强依赖 Apple Silicon Mac 的统一内存架构与 `macOS 14+`，暂不支持 Windows / Linux；`8 GB` 内存机型建议在设置中切换为 `Qwen3-ASR-0.6B-8bit` 轻量模型。
   - 多人同时抢话或远场嘈杂环境下，说话人分离与文字转写仍可能出现偏差，关键结论请直接点时间戳回听原音核实。
-  - 已完成配对迁移的 `NotePin S` 日常可完全脱离 `Open Pin` 独立收音；若购入全新未配对过的胶囊，首次获取设备配对密钥仍需借用一次 `Open Pin` 迁移或导入已有配对备份。
+  - 已完成配对迁移的 `NotePin S` 日常可完全脱离 `Open Pin` 独立收音；若购入全新未配对过的胶囊，首次获取设备配对密钥仍需借用一次 `Open Pin` 迁移或导入已有配对备份（国行 `plaud.cn` 账号首次配对可配合 [openpin-cn-bridge](https://github.com/a47968207-hash/openpin-cn-bridge) 完成）。
+
+<a id="compare"></a>
+### 5. 与现有热门方案的定位差异（什么时候该直接用别家工具？）
+
+如果你只需要下面左列里的轻量或线上会议场景，优先用对应的成熟工具会更省心；`Voice Memory` 专门解决右列这套“中文双端随身拾音 + 声纹防污染 + 留存完整思考推导过程”的组合痛点：
+
+| 现有代表工具 | 它的优势场景（建议直接用它） | `Voice Memory` 针对性补齐的差异化场景 |
+| :--- | :--- | :--- |
+| **[Anarlog（原 Hyprnote）](https://github.com/fastrepl/anarlog)** | **坐在电脑前开线上会议**：免拉会议机器人，直接录制系统音频与麦克风，一键安装包开箱即用 | 覆盖离开电脑后的**通勤路上口述与线下移动讨论**，并提供前置收件箱 `voice-inbox` 与正式知识库两层防碎片隔离 |
+| **[Open Pin](https://github.com/Obednal97/OpenPin)** | **纯英文单胶囊用户**：原生 macOS 安装包内置蓝牙同步、Whisper 转写与沟通节奏分析 | **同时接管 iPhone 语音备忘录与 NotePin S 并做双端同场去重**；采用 `Qwen3-ASR-1.7B + CAM++` 提升**中文多人讨论与中英技术词混排**准确度 |
+| **MacWhisper Pro / [VoiceInk](https://github.com/Beingpax/VoiceInk)** | **桌面实时语音输入或单音频文件快速转写**：零命令行环境配置，支持监控目录导出文本 | 内置**熟人声纹防污染工作台**（严格区分“仅改本场姓名”与“经同意写入长期声纹库”），防止外部讲师或路边环境音污染熟人声纹库 |
+| **Apple 原生语音备忘录 / Obsidian Voice Capture** | **单人几十秒简短备忘**：系统与软件自带，锁屏一键录制零配置出字 | 补齐 Apple 原生转写缺失的**多人说话人分离**、冬季厚外套口袋收音盲区的领口硬件协同，以及**保留初次口述推导过程与逐字核验原话引文** |
 
 ---
 
@@ -223,6 +235,16 @@ flowchart TD
 ### 2. 更新原生桌面应用与代码签名保护
 - **常规网页与 Python 更新**：执行 `bash scripts/build_macos_app.sh` 会保留 `/Applications/Voice Memory.app` 既有代码签名（避免重复触发 macOS 蓝牙与磁盘权限弹窗），待当前任务空闲后重开应用即生效。
 - **更新 Swift 原生组件**：退出应用后执行 `bash scripts/build_macos_app.sh --replace-native`。若使用固定开发者证书，可将 `security find-identity -v -p codesigning` 查到的 40 位十六进制证书指纹写入本机 `config/macos-signing-identity.txt`（不进 Git）以便每次升级沿用同一签名；确认接受临时签名变更时再附加 `--allow-identity-change`。单独构建分发包可执行 `bash scripts/build_macos_app.sh --build-only`。
+
+---
+
+## 配套开源项目：三步产品决策与知识沉淀闭环
+
+本项目与另外两个开源 Agent Skill 共同构成一套完整的产品工程日常工作流：
+
+1. **动手前先排雷 · [idea-landscape](https://github.com/a47968207-hash/idea-landscape)**（已收录于 `agentic-awesome-skills`）：在写第一行代码或立项前，先核查现成软件自带功能、企业版付费墙、权限限制与开源仓库维护状态，判断直接用、采购还是自研（本项目早期的[手机与随身录音硬件选型调研](docs/wearable-recorder-vs-phone-memory-pm-brief.md)即由它生成）。
+2. **定稿前独立挑刺 · [gpt-review](https://github.com/a47968207-hash/gpt-review)**：技术方案、PRD 或代码改动定稿前，按三分法隔离用户硬约束与主模型假设，调用独立模型联网核对事实，并在断网无历史净室做零上下文陌生读者测试。
+3. **日常思考与讨论沉淀 · `voice-memory`**（已收录于 `awesome-mlx`，国行胶囊配对辅助见 [openpin-cn-bridge](https://github.com/a47968207-hash/openpin-cn-bridge)）：把线下业务讨论与路上初次思考的完整推理过程离线留存进 Obsidian，持续反哺下一次产品判断。
 
 ---
 

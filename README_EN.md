@@ -48,6 +48,21 @@ I put my phone on the table in meetings. On winter walks, my coat muffled the mi
 
 For reusable notes, turn on [Antigravity in the optional console](#knowledge). Each knowledge note includes a quote, a timestamp and a transcript link so you can check the conditions behind the original decision.
 
+### How it compares with existing tools
+
+| Existing tool | When to use it instead | Why Voice Memory exists |
+| --- | --- | --- |
+| **[Anarlog (formerly Hyprnote)](https://github.com/fastrepl/anarlog)** | **Live meetings at your desk**: captures system + mic audio without meeting bots via a packaged installer | Built for **away-from-desk spoken thoughts and in-person discussions**, with a two-layer `voice-inbox/` staging separation so single-session notes do not clutter your curated Obsidian vault |
+| **[Open Pin](https://github.com/Obednal97/OpenPin)** | **English-first single-device NotePin S users**: native macOS installer with Whisper and conversation coaching | Unifies **both iPhone/Watch Voice Memos and NotePin S** (with cross-device overlap deduplication), pairs `Qwen3-ASR-1.7B` (Apple MLX) + `3D-Speaker CAM++` for **Mandarin & mixed Chinese-English technical speech**, and pairs with [openpin-cn-bridge](https://github.com/a47968207-hash/openpin-cn-bridge) for China Mainland `plaud.cn` pairing |
+| **MacWhisper Pro / [VoiceInk](https://github.com/Beingpax/VoiceInk)** | **System-wide dictation or quick one-off file transcription** | Strict **anti-pollution voiceprint workbench** separating one-session speaker renames from consent-verified long-term voiceprint enrollment |
+| **Apple Voice Memos / Obsidian Voice Capture** | **Quick solo voice notes** with zero setup | Adds **multi-speaker diarization** (missing in Apple's native transcript), collar-mic coverage when your phone is muffled in a winter coat pocket, and full reasoning-process preservation with verbatim quote verification |
+
+### Related projects in the same product workflow
+
+- **[idea-landscape](https://github.com/a47968207-hash/idea-landscape)** — Before writing code, check built-in software features, SaaS paywalls, admin permission walls, and open-source repo health to decide whether to use an existing feature, buy, or build.
+- **[gpt-review](https://github.com/a47968207-hash/gpt-review)** — Before shipping a spec, PRD, or patch, run an independent cross-model fact & logic audit (separating hard user constraints from model assumptions) plus an offline zero-context reader test.
+- **voice-memory** — Capture day-to-day discussions and first-pass spoken reasoning locally on Apple Silicon so the "why" behind decisions survives into your knowledge base.
+
 ## Everyday tasks
 
 Run these commands from the project directory. You can add components later without replacing your settings.
