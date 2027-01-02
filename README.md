@@ -172,7 +172,9 @@ open "/Applications/Voice Memory.app"
 <a id="apple-check"></a>
 ### 2. 本地模型切换与 Apple 录音权限自检
 - **界面直接切换本地转写模型**：在「更多 → 本地模型」下拉框中可直接查看本机已缓存的 `Apple MLX` 语音模型体积与离线就绪状态（如在 `Qwen3-ASR-1.7B-8bit` 与轻量 `Qwen3-ASR-0.6B-8bit` 间一键切换），并可锁定强制纯离线运行开关。
-- **Apple 本地录音只读体检**：点击「更多 → Apple 本地录音 → 检查读取」，应用会调用 `FFmpeg` 逐份验证本机可见语音备忘录的权限与解码完整性，不触发导入或转写。若提示未授权，在 macOS [隐私与安全性](https://support.apple.com/zh-cn/guide/mac-help/mchl211c911f/27/mac/27) 放行 `Voice Memory.app` 后重开即可。
+- **检查 Apple 本地录音**。使用可选控制台时，在「更多 → Apple 本地录音 → 检查读取」查看本机可解码的录音数。这一步只读取文件，不导入、不转写，也不改变同步范围。定时同步显示发现的文件数，读取检查显示实际解码数。
+  - 若 macOS 拒绝读取，点击「打开权限设置」。访达会选中当前安装的应用，并打开[隐私与安全性](https://support.apple.com/zh-cn/guide/mac-help/mchl211c911f/27/mac/27)。完全磁盘访问范围较广，请仅在信任应用时授权。若开关已开仍被拒绝，仅从权限列表移除 Voice Memory，再把访达中选中的应用拖回列表，开启权限并退出重开。无需删除应用、录音或给通用 Python 解释器授权。
+  - 上次访问失败时，重开应用会自动复查。检查通过后，新增录音会按原设置同步。若提示目录不存在或索引不可读，先打开语音备忘录，确认录音已下载到 Mac 并可播放，再检查读取。
 
 <a id="voices"></a>
 ### 3. 声纹防污染管理、术语词典与原音回听
@@ -233,6 +235,7 @@ flowchart TD
 窗口可见时，原生外壳约每 6 秒轻量检查一次页面响应与左上角侧栏渲染（仅在内存比对极小区域像素，不落盘截图）。若遇 WebKit 进程异常退出或连续三次白屏无响应，会自动重建视图并恢复到刚才浏览的栏目与会话，后台正在进行的蓝牙收音和转写进程不受影响；也可随时按 `⌘⇧R`（菜单「恢复控制台」）手动刷新界面。
 
 ### 2. 更新原生桌面应用与代码签名保护
+- **更换签名后检查授权**。例如从临时签名改用 Apple Development，系统设置可能仍显示旧版的授权。安装程序确认签名身份发生变化后，会让新应用在下次启动时只读检查 Apple 录音。若系统仍拒绝访问，请按上方「检查 Apple 本地录音」重新添加应用。沿用同一签名身份的常规更新不会触发这项额外检查。
 - **常规网页与 Python 更新**：执行 `bash scripts/build_macos_app.sh` 会保留 `/Applications/Voice Memory.app` 既有代码签名（避免重复触发 macOS 蓝牙与磁盘权限弹窗），待当前任务空闲后重开应用即生效。
 - **更新 Swift 原生组件**：退出应用后执行 `bash scripts/build_macos_app.sh --replace-native`。若使用固定开发者证书，可将 `security find-identity -v -p codesigning` 查到的 40 位十六进制证书指纹写入本机 `config/macos-signing-identity.txt`（不进 Git）以便每次升级沿用同一签名；确认接受临时签名变更时再附加 `--allow-identity-change`。单独构建分发包可执行 `bash scripts/build_macos_app.sh --build-only`。
 

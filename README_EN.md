@@ -161,7 +161,11 @@ To pair with your iPhone, pause the Mac connection for ten minutes under More. F
 
 ### Check Apple Voice Memos
 
-Use More → Apple Local Recordings → Check Read Access to decode local Voice Memos without importing or transcribing them. This check includes local recordings older than the initial import window. Terminal and the console have separate permissions. A successful check clears an earlier access warning in the device view. If access is still denied, check Voice Memory in [Privacy & Security](https://support.apple.com/guide/mac-help/mchl211c911f/mac) and reopen the app.
+In the optional console, use More → Apple Local Recordings → Check Read Access. This decodes local files without importing, transcribing or changing the import window. Scheduled sync reports files found, while the read check reports files decoded.
+
+If macOS denies access, choose Open Permission Settings. Finder selects the installed app and [Privacy & Security](https://support.apple.com/guide/mac-help/mchl211c911f/mac) opens. Full Disk Access is broad. Grant it only if you trust the app. If access is already enabled but still denied, remove just the Voice Memory entry from that list, drag the selected app back in, enable it and quit and reopen Voice Memory. Keep the app and recordings in place. There is no need to grant access to a system Python interpreter.
+
+After an access failure, the console checks again on startup. The installer also requests a read check after a signing identity change, such as switching from ad hoc signing to Apple Development. The permissions list may still show the old app as enabled. New recordings follow your existing sync schedule. If the folder is missing or the index cannot be read, check that Voice Memos can play the downloaded recordings on this Mac and retry.
 
 ### Recover recordings and check notes
 

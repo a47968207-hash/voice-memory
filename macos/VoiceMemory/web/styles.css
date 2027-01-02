@@ -391,6 +391,7 @@ dialog label.eraseText input{width:16px;height:16px;accent-color:#af392f;flex:no
 #modalForm .eraseConfirm{background:#b63930;color:white;transition:none}
 #modalForm .eraseConfirm:hover{background:#a62e25}
 .verifyAudio{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-top:16px;font-size:13px}
+.verifyAudio>div{flex:1;min-width:0}
 .verifyAudio strong{font-weight:560}
 .verifyAudio span,.voiceSample small{display:block;margin:4px 0;color:var(--muted);font-size:12px;line-height:1.55}
 .verifyAudio button{flex:none}

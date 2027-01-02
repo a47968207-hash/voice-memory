@@ -121,6 +121,7 @@ def install(root, target, *, build_only=False, replace_native=False, allow_chang
     token = inputs(root, project_ui, identity)
     receipt = root / "config/installed-native.txt"
     old = None
+    same_identity = True
     if not build_only and os.path.lexists(target):
         old = inspect(target, root)
         record = receipt if receipt.exists() else build / receipt.name
@@ -183,6 +184,16 @@ def install(root, target, *, build_only=False, replace_native=False, allow_chang
                 print(f"自动恢复失败，原文件保存在 {folder}。", file=sys.stderr)
                 raise
             raise
+        if not same_identity:
+            # macOS 可能继续显示旧签名的授权。由新应用自己验证读取能力。
+            print("签名身份已更换。若 Apple 录音仍被拒绝，请在完全磁盘访问列表中移除旧条目，"
+                  "重新添加当前应用并重开。")
+            try:
+                receipt.with_name("apple_verify.request").touch(exist_ok=False)
+            except FileExistsError:
+                pass
+            except OSError:
+                print("未能安排自动复查。请在更多中检查 Apple 本地录音读取权限。", file=sys.stderr)
         print(f"已安装到 {target}。")
     finally:
         if not preserve:

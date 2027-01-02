@@ -146,23 +146,29 @@
   }
   const checkedTime = iso => iso ? iso.slice(5,10)+" "+iso.slice(11,16)+" · " : "";
   function renderAppleCheck(){
-    const r=state.appleCheck||{}, last=state.auto?.sources||{};
+    const r=state.appleCheck||{};
     const active=r.status==="running";
-    const newerFailure=!active&&last.apple==="permission_denied"&&last.checked_at>(r.checked_at||"");
+    const denied=r.status==="permission_denied";
+    show("appleAccess",denied);
     const messages={
       running:r.local?`正在检查 ${r.checked} / ${r.local} 份录音`:"正在读取录音目录…",
       disabled:"已停用 Apple 录音来源",
-      permission_denied:"请在「隐私与安全性」中核对 Voice Memory 的访问权限",
+      permission_denied:(r.stage==="file"?"无法读取录音文件。":"macOS 拒绝读取录音目录。")+
+        "请为 Voice Memory 开启完全磁盘访问。若已开启，仅从权限列表移除该项，再添加访达中选中的应用，开启权限并重新打开应用。",
+      database_error:"语音备忘录索引暂时不可读。请打开语音备忘录，等同步完成后重试。",
+      storage_low:"本机空间不足，请释放空间后重试。",
       dir_not_found:"未找到本机语音备忘录目录",missing_file:"请检查录音文件和 FFmpeg 是否可用",
       error:"检查失败，请稍后重试"
     };
     let message=messages[r.status]||"只检查读取情况，不导入或转写";
-    if(["ok","partial"].includes(r.status)){
+    if(r.status==="ok" && r.source==="sync"){
+      message=r.local==null?"上次同步已读取录音目录":`上次同步找到 ${r.local} 份本地录音`;
+    }else if(["ok","partial"].includes(r.status)){
       message=r.local?`本地 ${r.decoded} / ${r.local} 份可读取`:"本地暂无录音";
       if(r.short)message+=`，其中 ${r.short} 份时长偏短`;
       if(r.listed>r.local)message+=`，另有 ${r.listed-r.local} 份未在本地找到`;
     }
-    $("appleReport").textContent=newerFailure?messages.permission_denied:checkedTime(r.checked_at)+message;
+    $("appleReport").textContent=checkedTime(r.checked_at)+message;
     $("appleVerify").disabled=active;
     $("appleVerify").textContent=active?"检查中…":"检查读取";
   }
@@ -187,7 +193,7 @@
     const s=a.sources||{};
     if(s.failed)lines.push("上次定时检查有 "+s.failed+" 份转写失败，请在会话中查看重试进度。");
     if(s.apple_read_check?.waiting)lines.push("Apple 有 "+s.apple_read_check.waiting+" 份录音尚未下载，下一次定时检查会继续获取。");
-    if(["permission_denied","error","dir_not_found","storage_low"].includes(s.apple))
+    if(["permission_denied","partial","error","dir_not_found","database_error","storage_low"].includes(s.apple))
       lines.push("Apple 录音未完成读取，请在「更多」中检查本机来源。");
     if(["error","storage_low"].includes(s.pin))lines.push("胶囊原音导入失败，请检查磁盘空间和本机目录。");
     const box=$("syncIssues");
@@ -218,7 +224,7 @@
     show("pairingConflict",conflict);
     if(conflict)$("autoHint").textContent="胶囊配对冲突，暂停接收新录音。请查看下方的 NotePin S 配对说明。";
     showSyncIssues(a);
-    $("scheduleReport").textContent=a.scheduled?a.message:a.report||"";
+    $("scheduleReport").textContent=a.scheduled?a.message:(a.report?"上次同步 · "+a.report:"");
     if(a.inventory_at)$("networkHint").textContent+=" 上次核对胶囊清单 "+a.inventory_at.slice(5,16).replace("T"," ")+"。";
     for(const el of document.querySelectorAll("[data-pref]")){
       const v=c[el.dataset.pref];
@@ -1211,6 +1217,18 @@
     $("previewNotes").onclick=safe(previewNotes);
     $("recoverDelete").onclick=safe(async()=>{
       await rpc("recordings.recover");await reloadAll(false);toast("已完成上次删除操作的核对");
+    });
+    let checkOnReturn=false;
+    $("appleAccess").onclick=safe(async()=>{
+      checkOnReturn=true;
+      try{ await rpc("apple.openAccess"); }
+      catch(error){ checkOnReturn=false; throw error; }
+    });
+    window.addEventListener("focus",()=>{
+      if(checkOnReturn && !document.hidden){
+        checkOnReturn=false;
+        if(state.appleCheck?.status==="permission_denied") $("appleVerify").click();
+      }
     });
     $("appleVerify").onclick=safe(async()=>{
       $("appleVerify").disabled=true;

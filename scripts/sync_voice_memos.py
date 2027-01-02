@@ -99,20 +99,22 @@ def discover_voice_memos(
     min_duration_sec: float = 1.2,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     rec_dir = recordings_dir or _resolve_recordings_dir()
-    if not rec_dir.exists():
-        return "dir_not_found", []
     try:
-        _ = list(rec_dir.iterdir())
+        # 直接列举目录，避免把系统拒绝访问误报为目录不存在。
+        entries = list(rec_dir.iterdir())
     except PermissionError:
         return "permission_denied", []
+    except (FileNotFoundError, NotADirectoryError):
+        return "dir_not_found", []
 
     db_path = rec_dir / "CloudRecordings.db"
     items_by_filename: Dict[str, Dict[str, Any]] = {}
     trashed_filenames: set[str] = set()
 
     if db_path.exists():
+        conn = None
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(ZCLOUDRECORDING)").fetchall()}
             sel_uuid = "ZUNIQUEID" if "ZUNIQUEID" in cols else "''"
             sel_lsort = "ZCUSTOMLABELFORSORTING" if "ZCUSTOMLABELFORSORTING" in cols else "''"
@@ -123,7 +125,7 @@ def discover_voice_memos(
                 "FROM ZCLOUDRECORDING"
             )
             for zuuid, zdate, zdur, zpath, zlsort, zlraw, zevict in conn.execute(query).fetchall():
-                if not zpath:
+                if not zpath or Path(str(zpath)).name in {"", ".", ".."}:
                     continue
                 fname = Path(str(zpath)).name
                 if zevict is not None:
@@ -131,12 +133,15 @@ def discover_voice_memos(
                     continue
                 if not isinstance(zdate, (int, float)):
                     continue
-                dur_f = float(zdur or 0.0)
+                try:
+                    dur_f = float(zdur or 0.0)
+                    start_ts = float(zdate) + APPLE_EPOCH_OFFSET
+                    start_dt = dt.datetime.fromtimestamp(start_ts, tz=SH_TZ)
+                except (TypeError, ValueError, OverflowError, OSError):
+                    continue
                 if 0.0 < dur_f < min_duration_sec:
                     continue
                 f_p = rec_dir / fname
-                start_ts = float(zdate) + APPLE_EPOCH_OFFSET
-                start_dt = dt.datetime.fromtimestamp(start_ts, tz=SH_TZ)
                 uid = str(zuuid or "").strip() or fname
                 items_by_filename[fname] = {
                     "uid": uid,
@@ -148,16 +153,25 @@ def discover_voice_memos(
                     "custom_title": _clean_custom_title(zlsort, zlraw),
                     "from_db": True,
                 }
-            conn.close()
-        except Exception:
-            pass
+        except sqlite3.Error:
+            # 索引暂时不可读时保留原件，避免把已删除的录音当作新文件导入。
+            return "database_error", []
+        finally:
+            if conn is not None:
+                conn.close()
 
-    for f_p in sorted(rec_dir.glob("*.m4a")):
+    for f_p in sorted(entries):
+        if f_p.suffix.lower() != ".m4a" or f_p.is_symlink() or not f_p.is_file():
+            continue
         if f_p.name in trashed_filenames or f_p.name in items_by_filename:
             continue
         m_fn = re.match(r"^(20\d{6})\s+(\d{6})(?:-([A-Za-z0-9]+))?", f_p.stem)
         if m_fn:
-            dt_obj = dt.datetime.strptime(m_fn.group(1) + m_fn.group(2), "%Y%m%d%H%M%S").replace(tzinfo=SH_TZ)
+            try:
+                dt_obj = dt.datetime.strptime(m_fn.group(1) + m_fn.group(2), "%Y%m%d%H%M%S").replace(tzinfo=SH_TZ)
+            except ValueError:
+                m_fn = None
+        if m_fn:
             start_ts = dt_obj.timestamp()
             uid = m_fn.group(3) or f_p.name
         else:

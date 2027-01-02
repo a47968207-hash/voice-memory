@@ -2143,7 +2143,7 @@ def api_dashboard_bootstrap() -> Dict[str, Any]:
         "device": _ui_device(True),
         "auto": _auto.status(), "organizer": _organizer.status(),
         "speakers": api_speakers_list(),
-        "apple_check": _apple_check.status(),
+        "apple_check": _apple_check.latest(_auto.source_status()),
         "hotwords": api_hotwords_get(),
         "system": api_system_get(),
     }
@@ -2334,11 +2334,13 @@ def _dispatch(method, p):
         return _organizer.configure(p)
     if method == "schedule.save":
         return save_schedule(p.get("enabled"), p.get("times"))
+    if method == "apple.openAccess":
+        return apple_check.open_access_settings(VAULT_ROOT)
     if method == "apple.verify":
         return _apple_check.start()
     if method == "auto.get":
         return {"auto": _auto.status(), "organizer": _organizer.status(), "device": _ui_device(),
-                "apple_check": _apple_check.status(), "review": _review.status()}
+                "apple_check": _apple_check.latest(_auto.source_status()), "review": _review.status()}
     if method == "auto.preferences":
         return _auto.set_options(p)
     if method == "auto.set":

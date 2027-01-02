@@ -137,6 +137,14 @@ class UpdateTests(unittest.TestCase):
             self.assert_single()
             self.assertFalse(self.receipt.exists())
 
+    def test_explicit_identity_change_requests_read_check_only(self):
+        installer.compatible.return_value = False
+        installer.install(self.root, self.target, replace_native=True, allow_change=True)
+        self.assert_single("second")
+        self.assertTrue(self.receipt.with_name("apple_verify.request").is_file())
+        self.assertFalse(self.receipt.with_name("apple_read_check.request").exists())
+        self.assertFalse(self.receipt.with_name("schedule_pending.json").exists())
+
     def test_first_install_and_compatible_upgrade(self):
         self.target.rename(self.root / "old")
         installer.install(self.root, self.target)
@@ -145,6 +153,7 @@ class UpdateTests(unittest.TestCase):
         self.new = "third"
         installer.install(self.root, self.target)
         self.assert_single("third")
+        self.assertFalse(self.receipt.with_name("apple_verify.request").exists())
         self.assertTrue(self.receipt.read_text().endswith(" third\n"))
 
     def test_running_process_keeps_old_version(self):

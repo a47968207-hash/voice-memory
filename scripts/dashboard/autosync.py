@@ -14,7 +14,7 @@ from notepin import driver
 from recording_integrity import receipt
 import run_batch
 import sync_openpin
-from dashboard import scheduler, power
+from dashboard import apple_check, scheduler, power
 
 
 def login_path():
@@ -156,17 +156,18 @@ class AutoSync:
     def display_sources(self):
         """显示最近一次权限核对结果，保留批处理原始记录供后续补录使用。"""
         last = self.source_status()
-        if last.get("apple") not in {"permission_denied", "dir_not_found"}:
-            return last
         try:
-            report = json.loads((self.root / "config/apple_verify.json").read_text())
-            if isinstance(report, dict) and report.get("status") == "ok":
-                verified = dt.datetime.fromisoformat(report["checked_at"])
-                attempted = dt.datetime.fromisoformat(last["checked_at"])
-                if verified > attempted:
-                    return {**last, "apple": "ok", "apple_verified_at": report["checked_at"]}
-        except (KeyError, OSError, TypeError, ValueError):
-            pass
+            check = run_batch._safe_read_state(self.root / "config/apple_verify.json")
+        except (OSError, RuntimeError):
+            return last
+        report = apple_check.current_report(check, last)
+        status = report.get("status")
+        if report.get("source") == "sync" or not report.get("checked_at"):
+            return last
+        if status in apple_check.ACCESS_ERRORS and status != last.get("apple"):
+            return {**last, "apple": status, "apple_verified_at": report["checked_at"]}
+        if (status == "ok" or (status == "partial" and report.get("checked"))) and last.get("apple") in apple_check.ACCESS_ERRORS:
+            return {**last, "apple": status, "apple_verified_at": report["checked_at"]}
         return last
 
     def status(self):
@@ -181,6 +182,8 @@ class AutoSync:
                 message = "已连接 · Apple 录音未授权"
             elif self.phase == "idle" and sources.get("apple") == "dir_not_found":
                 message = "已连接 · 未找到 Apple 录音目录"
+            elif self.phase == "idle" and sources.get("apple") == "database_error":
+                message = "已连接 · Apple 录音索引暂不可读"
             queue = run_batch._safe_read_state(self.queue)
             wifi = queue.get("wifi", {})
             records = queue.get("observed", {})
@@ -617,7 +620,7 @@ class AutoSync:
         if self.received:
             message = "蓝牙接收完成，已检查本机录音"
         sources = self.source_status()
-        if sources.get("apple") in {"permission_denied", "dir_not_found"}:
+        if sources.get("apple") in apple_check.ACCESS_ERRORS:
             message += " · Apple 录音待读取"
         if sources.get("apple_read_check", {}) and sources["apple_read_check"].get("waiting"):
             message += " · Apple 录音待下次补取"
@@ -738,7 +741,7 @@ class AutoSync:
             queue = self.reconcile_transfer()
             local = (self.local_done and not self.pending() and not queue.get("ready")) or self.process_local(all_sources=True)
             report = "已检查本机，胶囊待下次补取" if local else "本机与胶囊均待重试"
-            if local and self.source_status().get("apple") in {"permission_denied", "dir_not_found"}:
+            if local and self.source_status().get("apple") in apple_check.ACCESS_ERRORS:
                 report = "Apple 录音待读取，胶囊待下次补取"
             if self.pairing_conflict:
                 report += " · 请检查配对"
